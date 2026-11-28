@@ -296,7 +296,10 @@ PipelineCache::BuiltModule PipelineCache::BuildModule(
 	inputs.Raw(function_code.data(), function_code.size_bytes()); // Last, so it needs no size.
 	const auto id = XXH3_64bits(inputs.bytes.data(), inputs.bytes.size());
 
-	ValidateShaderSpirv(ShaderRecompiler::StageName(key.stage), key.hash, result.spirv,
+	// Dumped first: a module that fails validation ends the process.
+	const auto* stage = ShaderRecompiler::StageName(key.stage);
+	DumpShader(result.spirv, fmt::format("{}_{:016x}_{:016x}.spv", stage, key.hash, id));
+	ValidateShaderSpirv(stage, key.hash, result.spirv,
 	                    profile.maintenance8);
 	BuiltModule built {
 	    .module = {
@@ -328,8 +331,6 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	                                         Common::DebugCounters::Peak::ShaderCompileNs);
 	auto built = BuildModule(m_graphics, key, options, std::move(translated), program.specialization,
 	                         program.FunctionCode(), push_data);
-	DumpShader(built.spirv, fmt::format("{}_{:016x}_{:016x}.spv", ShaderRecompiler::StageName(key.stage),
-	                                    key.hash, built.module.id));
 	auto& module = program.modules.emplace_back(std::move(built.module));
 	m_compiled[static_cast<size_t>(key.stage)]++;
 	// Guest geometry shaders are compiled through the host mesh stage.
