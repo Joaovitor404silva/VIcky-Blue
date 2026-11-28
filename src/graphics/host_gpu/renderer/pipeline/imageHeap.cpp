@@ -277,8 +277,71 @@ void ImageHeap::Unwatch(const Memory& memory) {
 	    [&](size_t begin, size_t end) { Watch<false>(memory, begin, end); });
 }
 
+void ImageHeap::WatchDccMetadata(const std::vector<GuestRange>& ranges, bool replace) {
+	std::scoped_lock lock {m_mutex};
+	if (replace) {
+		for (auto& [page, dirty]: m_dcc_pages) dirty |= 2u; // Unneeded until a range claims it.
+	}
+	for (const auto& range: ranges) {
+		if (!range.Valid()) continue;
+		const auto end = Common::AlignUp(range.address + range.size, TRACKER_PAGE_SIZE);
+		for (auto page = Common::AlignDown(range.address, TRACKER_PAGE_SIZE); page < end;
+		     page += TRACKER_PAGE_SIZE) {
+			const auto [entry, added] = m_dcc_pages.try_emplace(page, uint8_t {0});
+			if (added) {
+				m_page_manager.UpdatePageWatchers<true>(page, TRACKER_PAGE_SIZE);
+				// It was read before the watch: read it again.
+				m_dcc_dirty.store(true, std::memory_order_relaxed);
+			} else {
+				entry->second &= 1u;
+			}
+		}
+	}
+	if (replace) {
+		std::erase_if(m_dcc_pages, [&](const auto& entry) {
+			if ((entry.second & 2u) == 0u) return false;
+			if ((entry.second & 1u) == 0u) {
+				m_page_manager.UpdatePageWatchers<false>(entry.first, TRACKER_PAGE_SIZE);
+			}
+			return true;
+		});
+	}
+}
+
+void ImageHeap::NoteMetadataWrite(uint64_t address, uint64_t size) {
+	std::scoped_lock lock {m_mutex};
+	if (m_dcc_pages.empty()) return;
+	const auto begin = Common::AlignDown(address, TRACKER_PAGE_SIZE);
+	const auto end   = Common::AlignUp(address + size, TRACKER_PAGE_SIZE);
+	bool       hit   = false;
+	if ((end - begin) / TRACKER_PAGE_SIZE <= m_dcc_pages.size()) {
+		for (auto page = begin; page < end && !hit; page += TRACKER_PAGE_SIZE) {
+			hit = m_dcc_pages.contains(page);
+		}
+	} else {
+		hit = std::ranges::any_of(m_dcc_pages, [&](const auto& entry) {
+			return entry.first >= begin && entry.first < end;
+		});
+	}
+	if (hit) m_dcc_dirty.store(true, std::memory_order_relaxed);
+}
+
 void ImageHeap::InvalidateMemory(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_mutex};
+	if (!m_dcc_pages.empty()) {
+		const auto end = Common::AlignUp(address + size, TRACKER_PAGE_SIZE);
+		for (auto page = Common::AlignDown(address, TRACKER_PAGE_SIZE); page < end;
+		     page += TRACKER_PAGE_SIZE) {
+			if (const auto found = m_dcc_pages.find(page); found != m_dcc_pages.end()) {
+				// The write must not fault again, so the page stays unwatched until it is read.
+				if ((found->second & 1u) == 0u) {
+					found->second |= 1u;
+					m_page_manager.UpdatePageWatchers<false>(page, TRACKER_PAGE_SIZE);
+				}
+				m_dcc_dirty.store(true, std::memory_order_relaxed);
+			}
+		}
+	}
 	for (auto& memory: m_memories) {
 		// Watches cover whole pages, so a write next to the table must unwatch its page too.
 		const auto origin = Common::AlignDown(memory->base, TRACKER_PAGE_SIZE);
@@ -534,8 +597,45 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		stale = true;
 		return true;
 	};
-	// Discovery applies the color metadata clears written since the last draw.
-	std::erase_if(m_dcc, retry);
+	// Discovery applies the color metadata clears written since the last draw. Resolving every
+	// DCC element on every draw is the largest cost of discovery, so it runs only when a clear
+	// may have been written: a watched metadata page was written by the guest or the GPU, an
+	// image was created or changed identity, or a frame began.
+	const bool        dcc_written    = m_dcc_dirty.exchange(false, std::memory_order_relaxed);
+	const auto        dcc_serial     = Image::serials.load(std::memory_order_relaxed);
+	if (dcc_written || stale || m_dcc_serial != dcc_serial ||
+	    m_dcc_frame != m_frame) {
+		m_dcc_frame  = m_frame;
+		m_dcc_serial = dcc_serial;
+		{
+			// Watch before reading, so a write during the read faults the page again.
+			std::scoped_lock lock {m_mutex};
+			for (auto& [page, dirty]: m_dcc_pages) {
+				if ((dirty & 1u) != 0u) {
+					dirty &= ~uint8_t {1};
+					m_page_manager.UpdatePageWatchers<true>(page, TRACKER_PAGE_SIZE);
+				}
+			}
+		}
+		std::vector<GuestRange> metadata;
+		metadata.reserve(m_dcc.size());
+		std::erase_if(m_dcc, [&](uint32_t index) {
+			const auto& element = m_elements[index];
+			if (element.state != State::Live) return true;
+			const auto binding = resolve(element);
+			if (binding.image_id == element.image &&
+			    (!element.image ||
+			     textures.m_slot_images[element.image].serial == element.serial)) {
+				if (!element.image && binding.desc.info.data.Empty()) return true;
+				metadata.push_back(binding.desc.info.metadata.range);
+				return false;
+			}
+			Mark(index, State::Stale);
+			stale = true;
+			return true;
+		});
+		WatchDccMetadata(metadata, true);
+	}
 	// Held elements retry once an image is created, such as a render target of their extent.
 	if (const auto serial = Image::serials.load(std::memory_order_relaxed);
 	    m_held_serial != serial) {
@@ -555,7 +655,10 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 			element.serial     = image.serial;
 			binding.layout     = image.ReadLayout();
 			binding.image_view = textures.FindTexture(binding.image_id, binding.desc);
-			if (binding.desc.info.metadata.kind == ImageMetadataKind::Dcc) m_dcc.push_back(index);
+			if (binding.desc.info.metadata.kind == ImageMetadataKind::Dcc) {
+				m_dcc.push_back(index);
+				WatchDccMetadata({binding.desc.info.metadata.range}, false);
+			}
 			m_away.emplace_back(image.serial, binding.image_id);
 		} else if (!binding.desc.info.data.Empty()) {
 			m_held.push_back(index);
@@ -647,6 +750,16 @@ void ImageHeap::UnmapMemory(uint64_t address, uint64_t size) {
 	}
 	std::erase_if(m_changes, other);
 	std::scoped_lock lock {m_mutex};
+	std::erase_if(m_dcc_pages, [&](const auto& entry) {
+		if (entry.first + TRACKER_PAGE_SIZE <= address || entry.first >= address + size) {
+			return false;
+		}
+		if ((entry.second & 1u) == 0u) {
+			m_page_manager.UpdatePageWatchers<false>(entry.first, TRACKER_PAGE_SIZE);
+		}
+		m_dcc_dirty.store(true, std::memory_order_relaxed);
+		return true;
+	});
 	std::erase_if(m_memories, [&](const std::unique_ptr<Memory>& memory) {
 		if (address >= memory->base + memory->size || memory->base >= address + size) {
 			return false;
@@ -668,6 +781,7 @@ void ImageHeap::RunGarbageCollector() {
 		return true;
 	});
 	m_suspend_draw = m_draw;
+	++m_frame;
 }
 
 void ImageHeap::Drop(Memory& memory) {
