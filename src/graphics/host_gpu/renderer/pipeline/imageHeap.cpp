@@ -498,6 +498,9 @@ void ImageHeap::Resize(Memory& memory, uint64_t base, uint64_t size) {
 void ImageHeap::Rebind(RenderExecutor& executor) {
 	KYTY_PROFILER_FUNCTION();
 	auto& textures = m_context.GetTextureCache();
+	// Earlier draws are recorded, so their writes to images with selected BC aliases publish now
+	// and the aliases' changes are taken below.
+	textures.PublishBcAliasWrites();
 	// A changed image refreshes; one that changed identity needs new elements.
 	TakeChanges();
 	std::erase_if(m_changes, [&](const Image::HeapChange& change) {
