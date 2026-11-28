@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/pipeline/spirvCleanup.h"
 
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
@@ -58,6 +59,11 @@ std::vector<uint8_t> StoreHeader(const GraphicContext& graphics) {
 	Writer header;
 	IoAll(header, stamp, SpirvProfile(graphics),
 	      graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize);
+	// Modules cleaned differently are not mixed: a store of another mode is rebuilt. Off adds
+	// nothing.
+	if (const auto cleanup = SpirvCleanupMode(); cleanup != SpirvCleanup::Off) {
+		IoAll(header, static_cast<uint32_t>(cleanup));
+	}
 	return std::move(header.bytes);
 }
 

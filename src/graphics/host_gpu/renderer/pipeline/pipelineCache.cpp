@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/pipeline/spirvCleanup.h"
 
 #include "common/assert.h"
 #include "common/debugCounters.h"
@@ -286,6 +287,7 @@ PipelineCache::BuiltModule PipelineCache::BuildModule(
 	auto result = ShaderRecompiler::CompileProgram(std::move(translated), options, specialization,
 	                                               push_data);
 	auto info = std::move(result.program).TakeCompiledInfo();
+	CleanupSpirv(result.spirv, SpirvCleanupMode());
 
 	// The same inputs give the same module id across runs.
 	ShaderRecompiler::IR::Writer inputs;
