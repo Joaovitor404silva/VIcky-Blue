@@ -905,7 +905,30 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			}
 			const auto mapping_offset = snapshot.flattened_srt.size();
 			snapshot.flattened_srt.resize(mapping_offset + 2u, 0u);
-			for (uint32_t word = 0; word < count; ++word) {
+			// Most dispatches find a large buffer table unchanged: comparing its words is much
+			// cheaper than normalizing and interning its rows again.
+			ResourcePlan::BufferTable* known = nullptr;
+			bool                       reuse = false;
+			if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Buffer>) {
+				if (bulk) {
+					if (program.buffer_tables.size() <= resource_index)
+						program.buffer_tables.resize(resource_index + 1u);
+					known = &program.buffer_tables[resource_index];
+					reuse = !known->candidates.empty() && known->first == first &&
+					        known->step == step && known->count == count &&
+					        known->words == heap_words;
+				}
+			}
+			if (reuse) {
+				auto child = root_resource;
+				child.indirect_root = resource_index;
+				descriptors.insert(descriptors.end(), known->candidates.begin(), known->candidates.end());
+				specializations.resize(specializations.size() + known->candidates.size(), child);
+				snapshot.flattened_srt.resize(mapping_offset);
+				snapshot.flattened_srt.insert(snapshot.flattened_srt.end(), known->mapping.begin(),
+				                              known->mapping.end());
+			}
+			for (uint32_t word = 0; !reuse && word < count; ++word) {
 				const auto table_offset = affine ? first + word * step : uint64_t {word} * 4u;
 				uint64_t pointer_base = 0u;
 				if (pointer != nullptr) {
@@ -944,6 +967,24 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 					const auto mapping_word = image_heap ? table_offset / 4u : word * child_count + child;
 					snapshot.flattened_srt.resize(mapping_offset + 2u + mapping_word, 0u);
 					snapshot.flattened_srt[mapping_offset + 1u + mapping_word] = ordinal;
+				}
+			}
+			if (known != nullptr && !reuse) {
+				if (descriptors.size() - children_begin >= RuntimeLayoutMinCandidates(program)) {
+					// Not swapped: heap_words may have grown for a larger table of the plan.
+					if (known->words.capacity() / 2u > heap_words.size())
+						*known = ResourcePlan::BufferTable();
+					known->words.assign(heap_words.begin(), heap_words.end());
+					known->first = first;
+					known->step  = step;
+					known->count = count;
+					known->candidates.assign(
+					    descriptors.begin() + static_cast<std::ptrdiff_t>(children_begin), descriptors.end());
+					known->mapping.assign(
+					    snapshot.flattened_srt.begin() + static_cast<std::ptrdiff_t>(mapping_offset),
+					    snapshot.flattened_srt.end());
+				} else {
+					*known = ResourcePlan::BufferTable();
 				}
 			}
 
@@ -1982,21 +2023,32 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 				    .root = root, .format = buffer.descriptor_format, .swizzle = buffer.descriptor_swizzle,
 				    .empty = (buffer.packed_stride & 0x3fffu) == 0u};
 			};
+			// Tables have many candidates (mostly padding) and few classes, so classes stays
+			// sorted and unique, and a candidate with the last one's class is not looked up.
 			std::vector<ResourceSpecialization::BufferLayoutClass> classes;
 			for (const auto& known: previous)
 				if (known.root == root) classes.push_back(known);
-			for (const auto i: ordinals) classes.push_back(class_of(specialization.buffers[i]));
 			std::ranges::sort(classes);
 			classes.erase(std::unique(classes.begin(), classes.end()), classes.end());
+			std::optional<ResourceSpecialization::BufferLayoutClass> last;
+			for (const auto i: ordinals) {
+				const auto layout = class_of(specialization.buffers[i]);
+				if (last == layout) continue;
+				last             = layout;
+				const auto found = std::ranges::lower_bound(classes, layout);
+				if (found == classes.end() || *found != layout) classes.insert(found, layout);
+			}
 			const auto dir = specialization.buffers[root].indirect_mapping_offset;
 			const auto mapping = snapshot.flattened_srt[dir];
 			const auto pairs = specialization.buffers[root].indirect_search_iterations != 0u;
 			const auto words = mapping + 1u + snapshot.flattened_srt[mapping] * (pairs ? 2u : 1u);
 			if (words + ordinals.size() > snapshot.flattened_srt.size())
 				return SpecializationFail("runtime layout words are missing");
+			auto found = classes.begin(); // Not empty: the root has a class.
 			for (uint32_t ordinal = 0; ordinal < ordinals.size(); ++ordinal) {
 				auto& buffer = specialization.buffers[ordinals[ordinal]];
-				const auto found = std::ranges::lower_bound(classes, class_of(buffer));
+				if (const auto layout = class_of(buffer); *found != layout)
+					found = std::ranges::lower_bound(classes, layout);
 				snapshot.flattened_srt[words + ordinal] =
 				    static_cast<uint32_t>(found - classes.begin()) | ((buffer.packed_stride & 0x3fffu) << 16u);
 				const auto mapping_offset = buffer.indirect_mapping_offset;
@@ -2575,7 +2627,8 @@ template <class S, class P> void IoPlan(S& io, P& plan) {
 	       selector_groups, control_flow, control_phis, srt_reads, source_reads, capture_specialization_reads,
 	       srt_plan_complete, resource_tracking_complete, runtime_layout_min_candidates, runtime_layout_slots, info, uniform_fill,
 	       // Derived on load.
-	       srt_code, srt_user_data, srt_captures, srt_scratch, material_keys, selector_keys] = plan;
+	       srt_code, srt_user_data, srt_captures, srt_scratch, material_keys, selector_keys,
+	      buffer_tables] = plan;
 	IoValues(io, values, control_phis);
 	IoAll(io, stage, shader_hash, user_data_base, user_data_count, memory_info, descriptor_sources,
 	      selector_groups, control_flow, srt_reads, source_reads, capture_specialization_reads,

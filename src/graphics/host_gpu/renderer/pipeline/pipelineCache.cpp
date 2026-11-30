@@ -322,6 +322,8 @@ bool PipelineCache::Program::RefreshCallSource(const ShaderRecompiler::IR::SrtRu
 				continue;
 			}
 			variant->resource_plan->material_keys = std::vector<uint32_t>();
+			variant->resource_plan->buffer_tables =
+			    std::vector<ShaderRecompiler::IR::ResourcePlan::BufferTable>();
 			for (auto& keys: variant->resource_plan->selector_keys) {
 				keys.values = std::vector<uint32_t>();
 			}

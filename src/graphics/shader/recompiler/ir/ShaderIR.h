@@ -735,6 +735,16 @@ struct ResourcePlan {
 		std::vector<uint32_t> values;
 		bool                  resolved = false;
 	};
+	// What the rows of a large buffer table last gave. It depends on nothing but these words and
+	// this geometry (and the plan), and every materialization reads the words again.
+	struct BufferTable {
+		std::vector<uint32_t>        words;
+		uint64_t                     first = 0;
+		uint64_t                     step  = 0;
+		uint64_t                     count = 0;
+		std::vector<DescriptorValue> candidates; // Distinct non-null rows, without padding.
+		std::vector<uint32_t>        mapping;    // With the word before it for its length.
+	};
 
 	ResourcePlan();
 	~ResourcePlan();
@@ -775,6 +785,7 @@ struct ResourcePlan {
 	mutable std::vector<uint64_t>           srt_scratch;
 	mutable std::vector<uint32_t>           material_keys;
 	mutable std::vector<SelectorKeys>       selector_keys;
+	mutable std::vector<BufferTable>        buffer_tables; // By buffer resource index.
 };
 
 struct Program: ResourcePlan {

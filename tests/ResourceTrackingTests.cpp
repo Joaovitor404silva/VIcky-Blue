@@ -7844,6 +7844,90 @@ void TestGpuKeyedRawIndexedStore() {
     Check(accepted && snapshot.buffers.size() >= rows, "distinct descriptor table lost candidates");
     Check(ms < 500, "interning distinct candidates is not linear in the table size");
   }
+  // A plan keeps the rows of its last large table. Reusing them must give what a plan that has
+  // seen nothing gives, the table must still be read, and any changed word must be seen.
+  {
+    constexpr uint32_t rows = 1000u;
+    enum class Change { None, Middle, Last, Null, Duplicate, Swizzle };
+    auto warm = ExtractResourcePlan(fixture->program);
+    const auto run = [](const ResourcePlan& tested, Change change, uint32_t count, uint32_t table,
+                        bool fail, ResourceSnapshot& snapshot,
+                        ResourceSpecialization& specialization) {
+      LinearTestMemory memory;
+      memory.words.resize((table - memory.base) / 4u + count * 4u, 0u);
+      const auto first = (table - memory.base) / 4u;
+      for (uint32_t row = 0; row < count; ++row) {
+        const auto at = first + row * 4u;
+        memory.words[at] = 0x100000u + row * 0x100u;
+        memory.words[at + 1u] = (4u << (row % 3u)) << 16u;
+        memory.words[at + 2u] = 0x40u;
+        memory.words[at + 3u] = 0x5204u;
+      }
+      const auto middle = first + (count / 2u) * 4u;
+      const auto last = first + (count - 1u) * 4u;
+      if (change == Change::Middle) {
+        memory.words[middle] = 0x900000u;
+        memory.words[middle + 1u] = 32u << 16u;
+      } else if (change == Change::Last) {
+        memory.words[last] = 0xa00000u;
+      } else if (change == Change::Null) {
+        std::fill_n(memory.words.begin() + middle, 4u, 0u);
+      } else if (change == Change::Duplicate) {
+        std::copy_n(memory.words.begin() + first, 4u, memory.words.begin() + middle);
+      } else if (change == Change::Swizzle) {
+        memory.words[middle + 1u] |= 0x80000000u;
+      }
+      if (fail) memory.fail_address = table + (count / 2u) * 16u;
+      std::array<uint32_t, 8> user_data{table, 16u << 16u, count, 0x5204u};
+      const SrtRuntime runtime{.user_data = user_data, .userdata = &memory,
+                               .read_specialization_memory = ReadLinearTestMemory};
+      FakeGuestMemory fake(ReadLinearTestMemory, &memory);
+      return MaterializeResources(tested, runtime, snapshot, specialization);
+    };
+    const auto check = [&](Change change, uint32_t count, uint32_t table, const char* what) {
+      // Slots only grow, so the fresh plan starts with the ones the warm plan has.
+      auto fresh = ExtractResourcePlan(fixture->program);
+      fresh.runtime_layout_slots = warm.runtime_layout_slots;
+      ResourceSnapshot warm_snapshot, fresh_snapshot;
+      ResourceSpecialization warm_specialization, fresh_specialization;
+      const bool warm_ok = run(warm, change, count, table, false, warm_snapshot, warm_specialization);
+      const bool fresh_ok =
+          run(fresh, change, count, table, false, fresh_snapshot, fresh_specialization);
+      bool same = warm_ok == fresh_ok;
+      if (same && warm_ok) {
+        same = warm_specialization == fresh_specialization &&
+               warm_snapshot.flattened_srt == fresh_snapshot.flattened_srt &&
+               warm_snapshot.buffers.size() == fresh_snapshot.buffers.size();
+        for (size_t i = 0; same && i < warm_snapshot.buffers.size(); ++i)
+          same = warm_snapshot.buffers[i].dwords == fresh_snapshot.buffers[i].dwords &&
+                 warm_snapshot.buffers[i].dword_count == fresh_snapshot.buffers[i].dword_count;
+      }
+      Check(same, what);
+      return warm_ok;
+    };
+    constexpr uint32_t table = 0x2000u;
+    Check(check(Change::None, rows, table, "first use of a large table differs from a fresh plan"),
+          "large table did not specialize");
+    check(Change::None, rows, table, "unchanged large table differs from a fresh plan");
+    for (const auto change : {Change::Middle, Change::Last, Change::Null, Change::Duplicate,
+                              Change::Swizzle}) {
+      check(change, rows, table, "changed row of a large table differs from a fresh plan");
+      check(change, rows, table, "repeated changed table differs from a fresh plan");
+      check(Change::None, rows, table, "restored large table differs from a fresh plan");
+    }
+    check(Change::None, rows, table + 0x1000u, "moved large table differs from a fresh plan");
+    check(Change::None, rows + 10u, table, "grown large table differs from a fresh plan");
+    check(Change::None, 300u, table, "shrunk large table differs from a fresh plan");
+    check(Change::None, rows, table, "regrown large table differs from a fresh plan");
+    ResourceSnapshot failed_snapshot;
+    ResourceSpecialization failed;
+    Check(!run(warm, Change::None, rows, table, true, failed_snapshot, failed),
+          "a kept large table hid a failed read");
+    check(Change::None, rows, table, "large table after a failed read differs from a fresh plan");
+    auto moved = std::move(warm);
+    warm = std::move(moved);
+    check(Change::None, rows, table, "large table of a moved plan differs from a fresh plan");
+  }
   // Rows of a large table change layout between dispatches. With one specialization entry per
   // candidate layout, every new table state compiled a new module (1.5 million SPIR-V words,
   // seconds of driver time, per frame). A large table keeps its layouts in runtime words
