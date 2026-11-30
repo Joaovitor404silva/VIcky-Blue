@@ -20,6 +20,7 @@ public:
 	KYTY_CLASS_NO_COPY(DescriptorHeap);
 
 	[[nodiscard]] vk::DescriptorSet Commit(vk::DescriptorSetLayout layout);
+	[[nodiscard]] size_t PoolCount() const noexcept { return m_pending_pools.size() + 1u; }
 
 private:
 	static constexpr uint32_t DescriptorSetBatch = 32;

@@ -11,6 +11,7 @@
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 
+#include <unordered_map>
 #include <array>
 #include <map>
 #include <mutex>
@@ -54,6 +55,13 @@ public:
 
 	void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
 	void                   ReadMemory(uint64_t vaddr, uint64_t size, bool is_write = false);
+	// Synchronous readbacks for KYTY_MEMORY_LOG, by who asked: [GPU thread][write]. GPU thread only.
+	struct ReadbackStats {
+		uint64_t                               count[2][2] {};
+		double                                 ms[2][2] {};
+		std::unordered_map<uint64_t, uint32_t> windows; // Readbacks per download window.
+	};
+	[[nodiscard]] ReadbackStats TakeReadbackStats() { return std::exchange(m_readbacks, {}); }
 	// Ends the draw window, whose draws share the stream copies of CPU-written ranges.
 	void                   EndDrawWindow() noexcept { m_draw_window++; }
 	[[nodiscard]] uint64_t DrawWindow() const noexcept { return m_draw_window; }
@@ -172,6 +180,7 @@ private:
 	uint64_t                                          m_draw_window = 0;
 	TextureCache&                                     m_texture_cache;
 	uint64_t                                          m_total_used_memory  = 0;
+	ReadbackStats m_readbacks;
 	uint64_t m_trigger_gc_memory  = 1ull * 1024 * 1024 * 1024;
 	uint64_t m_critical_gc_memory = 2ull * 1024 * 1024 * 1024;
 	uint64_t m_gc_tick            = 0;

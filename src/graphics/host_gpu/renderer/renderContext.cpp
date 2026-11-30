@@ -274,7 +274,8 @@ static int MemoryLogSeconds() {
 	return seconds;
 }
 
-static void LogMemory(const GraphicContext& graphics, const std::array<double, 2>& cleanup_ms) {
+static void LogMemory(RenderContext& context, const std::array<double, 2>& cleanup_ms) {
+	const auto& graphics = context.GetGraphics();
 	using Clock = std::chrono::steady_clock;
 	using Common::DebugCounters::Counter;
 	constexpr std::array counters {Counter::TextureUploadBytes, Counter::TextureDownloadBytes,
@@ -314,9 +315,26 @@ static void LogMemory(const GraphicContext& graphics, const std::array<double, 2
 		before[i]        = value;
 	}
 	text += fmt::format(" | texture up {:.0f} down {:.0f}, buffer up {:.0f} down {:.0f} MiB, evicted "
-	                    "{} textures {} buffers, GPU wait {} ms\n",
+	                    "{} textures {} buffers, GPU wait {} ms",
 	                    change[0] / MiB, change[1] / MiB, change[2] / MiB, change[3] / MiB, change[4],
 	                    change[5], change[6] / 1000000);
+	const auto readbacks = context.GetBufferCache().TakeReadbackStats();
+	uint32_t   repeated  = 0;
+	for (const auto& [window, hits]: readbacks.windows) repeated = std::max(repeated, hits);
+	text += " | readbacks";
+	for (int gpu = 0; gpu < 2; gpu++) {
+		for (int write = 0; write < 2; write++) {
+			text += fmt::format(" {} {} {} in {:.0f} ms,", gpu != 0 ? "GPU thread" : "other threads",
+			                    write != 0 ? "writes" : "reads", readbacks.count[gpu][write],
+			                    readbacks.ms[gpu][write]);
+		}
+	}
+	text += fmt::format(" {} windows, one up to {} times | {} command buffers, {} descriptor pools, "
+	                    "{} pending operations\n",
+	                    readbacks.windows.size(), repeated,
+	                    context.GetCommandScheduler().CommandBufferCount(),
+	                    context.GetDescriptorHeap().PoolCount(),
+	                    context.GetCommandScheduler().PendingOperationCount());
 	Log::WriteToConsoleAndLog(text);
 	last  = now;
 	total = worst = {};
@@ -338,7 +356,7 @@ void RenderContext::RunGarbageCollector() {
 		const auto middle = Clock::now();
 		m_buffer_cache.RunGarbageCollector();
 		const std::array cleanup_ms {Ms(middle - start).count(), Ms(Clock::now() - middle).count()};
-		LogMemory(m_graphics, cleanup_ms);
+		LogMemory(*this, cleanup_ms);
 	} else {
 		m_texture_cache.RunGarbageCollector();
 		m_buffer_cache.RunGarbageCollector();

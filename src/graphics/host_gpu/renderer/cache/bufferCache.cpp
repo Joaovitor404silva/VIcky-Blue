@@ -15,7 +15,9 @@
 #include "kernel/memory.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cinttypes>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <utility>
@@ -290,7 +292,8 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 		     "addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
 		     vaddr, size);
 	}
-	m_scheduler.Context().GetGpu().SendCommandSync([this, vaddr, size, is_write] {
+	const bool gpu_thread = GuestGpu::IsGpuThread();
+	m_scheduler.Context().GetGpu().SendCommandSync([this, vaddr, size, is_write, gpu_thread] {
 		if (is_write && !IsRegionRegistered(vaddr, size)) {
 			return;
 		}
@@ -300,8 +303,18 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 			    std::max(Common::AlignDown(vaddr, DownloadWindowSize), buffer.CpuAddress());
 			const auto end = std::min(std::max(start + DownloadWindowSize, vaddr + size),
 			                          buffer.CpuAddress() + buffer.Size());
+			static const bool trace = std::getenv("KYTY_MEMORY_LOG") != nullptr;
+			const auto        begin = std::chrono::steady_clock::now();
 			if (DownloadBufferMemory<false>(buffer, start, end - start)) {
 				m_memory_tracker.UnmarkRegionAsGpuModified(start, end - start);
+				if (trace) {
+					m_readbacks.count[gpu_thread][is_write]++;
+					m_readbacks.ms[gpu_thread][is_write] +=
+					    std::chrono::duration<double, std::milli>(
+					        std::chrono::steady_clock::now() - begin)
+					        .count();
+					m_readbacks.windows[start]++;
+				}
 			}
 		}
 		if (is_write) {
