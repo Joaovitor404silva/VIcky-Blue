@@ -5794,20 +5794,19 @@ public:
               "wrapped fault batch lost contents of its download window");
 
       constexpr uint64_t page_size = TRACKER_PAGE_SIZE;
-      constexpr uint64_t page_owner_offset = 0x4c0000;
-      constexpr uint64_t page_owner_size = 0xc0000;
+      constexpr uint64_t page_owner_offset = 0x500000;
+      constexpr uint64_t page_owner_size = 0x4c0000;
       constexpr uint64_t page_fault_offset = page_owner_offset + 0x100;
       constexpr uint64_t page_inside_offset =
           page_owner_offset + page_size - sizeof(uint32_t);
-      // The 4 MiB readback window starts before the owner, which clamps its
-      // start, and ends inside it.
+      // The 4 MiB readback window starts with the owner and ends inside it.
       constexpr uint64_t download_window = 0x400000;
-      constexpr uint64_t page_outside_offset = 0x500000;
+      constexpr uint64_t page_outside_offset =
+          page_owner_offset + download_window;
       constexpr uint64_t page_window_offset =
           page_outside_offset - sizeof(uint32_t);
-      static_assert((base + page_outside_offset) % download_window == 0 &&
-                    page_outside_offset > page_owner_offset &&
-                    page_outside_offset < page_owner_offset + page_owner_size);
+      static_assert((base + page_owner_offset) % download_window == 0 &&
+                    download_window < page_owner_size);
       constexpr uint32_t page_stale = 0x13579bdfu;
       constexpr uint32_t page_value = 0x2468ace0u;
       constexpr std::array page_offsets{
