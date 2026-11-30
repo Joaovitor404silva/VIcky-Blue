@@ -737,6 +737,10 @@ struct PipelineCacheTestAccess {
 
   static auto Compiled(const PipelineCache &cache) { return cache.m_compiled; }
 
+  static bool WaitForRecipeWorkers(const PipelineCache &cache) {
+    return cache.WaitForRecipeWorkers(std::chrono::seconds(30));
+  }
+
   static bool WaitForSpeculativeBuild(PipelineCache &cache, uint64_t module_id) {
     const auto it = cache.m_speculative_compute_builds.find(module_id);
     if (it == cache.m_speculative_compute_builds.end()) return false;
@@ -5790,17 +5794,20 @@ public:
               "wrapped fault batch lost contents of its download window");
 
       constexpr uint64_t page_size = TRACKER_PAGE_SIZE;
-      constexpr uint64_t page_owner_offset = 0x240000;
+      constexpr uint64_t page_owner_offset = 0x4c0000;
       constexpr uint64_t page_owner_size = 0xc0000;
       constexpr uint64_t page_fault_offset = page_owner_offset + 0x100;
       constexpr uint64_t page_inside_offset =
           page_owner_offset + page_size - sizeof(uint32_t);
-      // The 512 KiB readback window is clamped to the owner's start.
-      constexpr uint64_t download_window = 0x80000;
+      // The 4 MiB readback window starts before the owner, which clamps its
+      // start, and ends inside it.
+      constexpr uint64_t download_window = 0x400000;
+      constexpr uint64_t page_outside_offset = 0x500000;
       constexpr uint64_t page_window_offset =
-          page_owner_offset + download_window - sizeof(uint32_t);
-      constexpr uint64_t page_outside_offset =
-          page_owner_offset + download_window;
+          page_outside_offset - sizeof(uint32_t);
+      static_assert((base + page_outside_offset) % download_window == 0 &&
+                    page_outside_offset > page_owner_offset &&
+                    page_outside_offset < page_owner_offset + page_owner_size);
       constexpr uint32_t page_stale = 0x13579bdfu;
       constexpr uint32_t page_value = 0x2468ace0u;
       constexpr std::array page_offsets{
@@ -21587,7 +21594,8 @@ public:
       DrawRenderState state{.topology = topology, .ps_active = true,
                             .vertex_info = {vertex}, .ps_input_info = pixel};
       const DrawTargets targets{.depth = depth, .colors = {color}, .color_count = 1};
-      return context.GetPipelineCache().GetGraphicsPipeline(scheduler.Current(), state, targets);
+      return context.GetPipelineCache().GetGraphicsPipeline(
+          scheduler.Current(), state, targets, nullptr, nullptr, /*required=*/true);
     };
     auto &filled = pipeline(true, 2, 2);
     const auto draw = [&](const PipelineCache::Pipeline &selected,
@@ -52004,7 +52012,8 @@ void CheckVertexFormatModules(VulkanHarness &vulkan) {
     input.resources[0].fields[3] = DstSel(4, 5, 6, 7) | BufferFormat(format) << 12u;
     input.resources_dst[0] = {.registers_num = 4, .attr_id = 0};
     const auto *module = PipelineCacheTestAccess::GetProgram(cache, params, input);
-    return std::pair{module, cache.GetGraphicsPipeline(scheduler.Current(), state, {}).pipeline};
+    return std::pair{module, cache.GetGraphicsPipeline(
+        scheduler.Current(), state, {}, nullptr, nullptr, /*required=*/true).pipeline};
   };
   const auto uint8 = draw(F::k8_8_8_8UInt);
   const auto uint16 = draw(F::k16_16_16_16UInt);
@@ -52247,8 +52256,9 @@ void CheckShaderStore(VulkanHarness &vulkan) {
     u32 output = 0;
     bool operator==(const Session &) const = default;
   };
-  // Dispatches the compute program and creates the graphics pipeline.
-  const auto run = [&] {
+  // Dispatches the compute program and creates the graphics pipeline. After a background
+  // rebuild, that pipeline must be there without the lookup building it.
+  const auto run = [&](bool rebuild = false) {
     std::memset(mapped, 0, allocation_size);
     RenderContext context(vulkan.RuntimeContext(), store);
     auto &pipelines = context.GetPipelineCache();
@@ -52276,9 +52286,18 @@ void CheckShaderStore(VulkanHarness &vulkan) {
       context.MapMemory(base, allocation_size);
       processor.DispatchDirect(1, 1, 1, 0x41u);
       auto &scheduler = context.GetCommandScheduler();
+      // The dispatch above took its own recipe. The program lookup adopts the others, and
+      // completes the store, only if the workers are done by then.
+      Require(name, "rebuild workers", PipelineCacheTestAccess::WaitForRecipeWorkers(pipelines),
+              "the background rebuild did not finish");
       DrawRenderState state{.topology = vk::PrimitiveTopology::eTriangleList};
       pipelines.GetGraphicsPrograms(scheduler.Current(), state);
-      (void)pipelines.GetGraphicsPipeline(scheduler.Current(), state, {});
+      Require(name, "vertex program", state.vertex_info[0].stage.module != nullptr,
+              "the vertex program was not ready");
+      const auto &pipeline = pipelines.GetGraphicsPipeline(
+          scheduler.Current(), state, {}, nullptr, nullptr, /*required=*/!rebuild);
+      Require(name, "graphics pipeline", pipeline.pipeline != nullptr,
+              "the graphics pipeline was not ready");
       context.GetBufferCache().ReadMemory(base, sizeof(u32));
       (void)LibKernel::Memory::TryReadBacking(base, &session.output, sizeof(u32));
       context.UnmapMemory(base, allocation_size);
@@ -52331,17 +52350,20 @@ void CheckShaderStore(VulkanHarness &vulkan) {
   Require(name, "damaged record",
           run() == lost_pipeline && std::filesystem::file_size(store) == size,
           "a damaged record was loaded or not replaced");
-  // A store from another recompiler build is rebuilt at start-up from the recipes, which keep
-  // each module's inputs across builds: the run compiles nothing and finds its pipelines made.
+  // A store from another recompiler build is rebuilt in the background from the recipes, which
+  // keep each module's inputs across builds: the run takes its modules and pipelines as they
+  // finish, so none are there at start-up, and it compiles nothing itself.
   const auto recipes = std::filesystem::path(store).replace_extension(".recipes");
   Require(name, "recipes", std::filesystem::exists(recipes) && std::filesystem::file_size(recipes) > 0,
           "compiled modules left no recipes");
   const auto recipes_size = std::filesystem::file_size(recipes);
   flip(0);
+  auto rebuilt = warm;
+  rebuilt.prewarmed = {};
   Require(name, "rebuilt store",
-          run() == warm && std::filesystem::file_size(store) == size &&
+          run(true) == rebuilt && std::filesystem::file_size(store) == size &&
               std::filesystem::file_size(recipes) == recipes_size,
-          "a stale store was not rebuilt from the recipes before the run, or the recipes grew");
+          "a stale store was not rebuilt from the recipes during the run, or the recipes grew");
   Require(name, "rebuilt store reused", run() == warm && std::filesystem::file_size(store) == size,
           "the rebuilt store was not reused by the next start");
   // Recipes from another recipe format are dropped; without them a stale store starts over.
@@ -59120,6 +59142,16 @@ int main(int argc, char **argv) {
   using namespace Libs::Graphics;
 
   std::setvbuf(stdout, nullptr, _IONBF, 0);
+  // Each case checks single dispatches and draws, which the title's default skips while their
+  // pipelines build. Set these to 1 to run the cases with background builds.
+  for (const char *name : {"KYTY_ASYNC_COMPUTE", "KYTY_ASYNC_GRAPHICS"}) {
+    if (std::getenv(name) != nullptr) continue;
+#ifdef _WIN32
+    _putenv_s(name, "0");
+#else
+    setenv(name, "0", 1);
+#endif
+  }
   EnsureConfigInitialized();
   CheckLeastRecentlyUsedCacheOrdering();
   CheckSparseIndirectGroupMasks();

@@ -241,7 +241,8 @@ public:
 	const ShaderModule* GetComputeProgram(const HW::ComputeShaderInfo& regs,
 	                                      ShaderComputeInputInfo&      input_info);
 
-	// Without `required`, a pipeline still building is returned empty and its draw is skipped.
+	// Without `required`, a pipeline still building is returned empty and its draw is skipped,
+	// unless KYTY_ASYNC_GRAPHICS=0.
 	Pipeline& GetGraphicsPipeline(const CommandBuffer& command, const DrawRenderState& state,
 	                              const DrawTargets&        targets,
 	                              PipelineStaticParameters* live_static_params = nullptr,
@@ -349,6 +350,9 @@ private:
 	// first and optimized on a worker.
 	bool                                           m_fast_build = true;
 	bool                                           m_async_compute = false;
+	// KYTY_ASYNC_GRAPHICS=0: a draw waits for its modules and pipeline instead of being skipped.
+	// It builds a pipeline that the recipe rebuild is already building a second time.
+	bool                                           m_async_graphics = true;
 	// Set while PrecompileComputeProgram builds: failures leave no trace in m_program_cache.
 	bool                                           m_speculative = false;
 	// Optimized builds finished, for PromoteOptimized; after `stopping` a build destroys its own.
@@ -473,8 +477,12 @@ private:
 	// Ends the rebuild once everything is taken.
 	void AdoptRecipeWarmup(const ProgramKey* only = nullptr);
 	// Before a lookup of `key`: builds its recipes not started yet, waits for those building, and
-	// takes them. A speculative lookup only takes finished ones; false when some are not.
+	// takes them. A speculative lookup, and a graphics one unless KYTY_ASYNC_GRAPHICS=0, only
+	// takes finished ones; false when some are not.
 	bool AwaitRecipes(const ProgramKey& key);
+	// For tests: waits until the background rebuild's workers end, without adopting anything.
+	// False on timeout.
+	bool WaitForRecipeWorkers(std::chrono::milliseconds timeout) const;
 	// True when the rebuild delivers graphics pipeline `key` by itself; otherwise the caller
 	// builds it, and the rebuild leaves it.
 	bool ClaimRecipeGraphics(const GraphicsPipelineKey& key);

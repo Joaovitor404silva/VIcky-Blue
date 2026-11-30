@@ -801,6 +801,9 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 	if (const char* text = std::getenv("KYTY_ASYNC_COMPUTE"); text != nullptr) {
 		m_async_compute = m_fast_build && std::string_view(text) != "0";
 	}
+	if (const char* text = std::getenv("KYTY_ASYNC_GRAPHICS"); text != nullptr) {
+		m_async_graphics = std::string_view(text) != "0";
+	}
 	const auto hardware = std::max(std::thread::hardware_concurrency(), 1u);
 	m_optimizer_threads = std::clamp(hardware > 2u ? hardware - 2u : 1u, 2u, 12u);
 	if (const char* text = std::getenv("KYTY_PIPELINE_OPT_THREADS"); text != nullptr) {
@@ -1819,9 +1822,9 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(
 
 	auto [iter, inserted] = m_graphics_pipelines.try_emplace(key);
 	auto& pipeline        = iter->second;
-	if (required && pipeline.pipeline == nullptr) {
-		// The draw can no longer be skipped. Its modules are in use, so the warm-up's results are
-		// not adopted here: its build of this key, if any, is dropped when it is adopted.
+	if ((required || !m_async_graphics) && pipeline.pipeline == nullptr) {
+		// This draw must not be skipped. Its modules are in use, so the warm-up's results are not
+		// adopted here: its build of this key, if any, is dropped when it is adopted.
 		if (inserted) (void)ClaimRecipeGraphics(key);
 		if (const auto found = m_async_graphics_builds.find(key);
 		    found != m_async_graphics_builds.end()) {

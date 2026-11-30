@@ -1163,10 +1163,10 @@ bool PipelineCache::AwaitRecipes(const ProgramKey& key) {
 	using State      = RecipeWarmup::State;
 	const auto& list = found->second.items;
 	// A lookahead never waits: its recipes are built ahead of the others, modules and compute
-	// pipelines, so that the dispatch it saw finds them. A draw is skipped until the workers have
-	// built them; draws are skipped for their pipelines anyway. A dispatch waits: what it writes
-	// decides whether it may be skipped, and only its module tells.
-	if (m_speculative || key.stage != ShaderType::Compute) {
+	// pipelines, so that the dispatch it saw finds them. Unless KYTY_ASYNC_GRAPHICS=0, a draw is
+	// skipped until the workers have built them; draws are skipped for their pipelines anyway. A
+	// dispatch waits: what it writes decides whether it may be skipped, and only its module tells.
+	if (m_speculative || (m_async_graphics && key.stage != ShaderType::Compute)) {
 		if (!QueueRecipes(key)) return false;
 		found->second.taken = true; // First: adopting may end the rebuild.
 		AdoptRecipeWarmup(&key);
@@ -1212,6 +1212,13 @@ bool PipelineCache::AwaitRecipes(const ProgramKey& key) {
 	found->second.taken = true; // First: adopting may end the rebuild.
 	AdoptRecipeWarmup(&key);
 	return true;
+}
+
+bool PipelineCache::WaitForRecipeWorkers(std::chrono::milliseconds timeout) const {
+	auto* warmup = m_recipe_warmup.get();
+	if (warmup == nullptr) return true;
+	std::unique_lock lock(warmup->mutex);
+	return warmup->changed.wait_for(lock, timeout, [&] { return warmup->workers_left == 0; });
 }
 
 const char* PipelineCache::RecipeState(uint64_t module_id) const {
