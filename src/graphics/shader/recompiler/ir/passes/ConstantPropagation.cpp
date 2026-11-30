@@ -86,7 +86,9 @@ public:
 
 	std::unordered_map<Inst*, Location> locations;
 	std::vector<Location*>              pending; // Map nodes keep their addresses across rehashes.
-	std::unordered_set<Inst*> lowered_ancillary;
+	// In the order they were lowered; the set only rejects repeats.
+	std::vector<Inst*>        lowered_ancillary;
+	std::unordered_set<Inst*> lowered_ancillary_set;
 
 private:
 	std::vector<Inst*> affected;
@@ -712,7 +714,9 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 						    {Value(static_cast<uint32_t>(field.kind)), Value(0u)});
 						inst.SetArg(0, Value(&*input));
 						inst.SetArg(1, Value(offset.U32() - field.start));
-						worklist.lowered_ancillary.insert(source);
+						if (worklist.lowered_ancillary_set.insert(source).second) {
+							worklist.lowered_ancillary.push_back(source);
+						}
 						return;
 					}
 				}
@@ -2592,7 +2596,8 @@ bool PromoteFloatSelectAndPhi(const BlockList& blocks, FoldWorklist& worklist) {
 
 		size_t                           saved = 0u;
 		std::unordered_set<const Inst*>  bitcast_inputs;
-		std::unordered_set<Inst*>        ext_u32_inputs;
+		std::unordered_set<Inst*>        ext_u32_set;
+		std::vector<Inst*>               ext_u32_inputs; // Casts are added in this order.
 		bool                             ok = true;
 		for (const auto id: comp) {
 			Inst* n = cands[id];
@@ -2625,7 +2630,7 @@ bool PromoteFloatSelectAndPhi(const BlockList& blocks, FoldWorklist& worklist) {
 					ok = false;
 					break;
 				}
-				ext_u32_inputs.insert(p);
+				if (ext_u32_set.insert(p).second) ext_u32_inputs.push_back(p);
 			}
 			if (!ok) break;
 		}

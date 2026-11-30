@@ -303,14 +303,18 @@ size_t EliminateCommonSubexpressions(IR::Program& program) {
 		size_t    order;
 		IR::Inst* inst;
 	};
-	using Groups = std::unordered_map<std::vector<uint64_t>, std::vector<Occurrence>,
-	                                  CommonExpressionKeyHash>;
-	Groups groups;
+	// Keys hold addresses, so the map's order changes between runs. Visiting the groups by first
+	// occurrence keeps the output the same.
+	std::vector<std::vector<Occurrence>>                                          groups;
+	std::unordered_map<std::vector<uint64_t>, size_t, CommonExpressionKeyHash> group_indices;
 	for (size_t block = 0; block < count; ++block) {
 		size_t order = 0;
 		for (auto& inst: blocks[block]->Instructions()) {
 			if (auto key = CommonExpressionKey(inst); key.has_value()) {
-				groups[std::move(*key)].push_back({block, order, &inst});
+				const auto [group, inserted] =
+				    group_indices.try_emplace(std::move(*key), groups.size());
+				if (inserted) groups.emplace_back();
+				groups[group->second].push_back({block, order, &inst});
 			}
 			++order;
 		}
@@ -334,7 +338,7 @@ size_t EliminateCommonSubexpressions(IR::Program& program) {
 		return inst;
 	};
 	size_t eliminated = 0;
-	for (auto& [key, occurrences]: groups) {
+	for (auto& occurrences: groups) {
 		std::ranges::sort(occurrences, [&](const Occurrence& a, const Occurrence& b) {
 			return depth[a.block] != depth[b.block] ? depth[a.block] < depth[b.block]
 			                                        : a.block != b.block ? a.block < b.block
@@ -367,8 +371,7 @@ size_t EliminateCommonSubexpressions(IR::Program& program) {
 	// Expressions repeated only in sibling blocks have no existing definition that dominates
 	// every use. Hoist those pure operations to their nearest common dominator when all operands
 	// are already available there.
-	for (auto& [key, occurrences]: groups) {
-		(void)key;
+	for (const auto& occurrences: groups) {
 		std::vector<const Occurrence*> active;
 		for (const auto& occurrence: occurrences) {
 			if (occurrence.inst->GetOpcode() != IR::ValueOpcode::Void) active.push_back(&occurrence);

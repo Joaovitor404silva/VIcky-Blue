@@ -4860,6 +4860,65 @@ void TestNewShaderRecompilerCfgPostEndTargetMergePS() {
   CheckSpirvBinaryValidates(result.spirv);
 }
 
+// Both sides of every branch repeat the same values, so the compiler moves them above the branch.
+// Their order must not depend on where the instructions were allocated.
+void TestSharedExpressionOrderIsStable() {
+  constexpr uint32_t Branches = 50;
+  constexpr uint32_t Values = 4;
+  std::vector<uint32_t> shader;
+  const auto emit = [&](std::initializer_list<uint32_t> words) {
+    shader.insert(shader.end(), words);
+  };
+  for (uint32_t i = 0; i < Values; ++i) {
+    emit({EncodeDs0(0x36, i * 4u), EncodeDs1(1u + i, 0, 0)}); // ds_read_b32 v[1 + i], v0
+  }
+  for (uint32_t branch = 0; branch < Branches; ++branch) {
+    const uint32_t constant = 129u + branch;
+    std::array<std::vector<uint32_t>, 2> sides;
+    for (uint32_t side = 0; side < sides.size(); ++side) {
+      auto &words = sides[side];
+      // The second value uses the first one.
+      words.push_back(EncodeVop2(0x1d, 20, constant, 1)); // v_xor_b32 v20, constant, v1
+      words.push_back(EncodeVop2(0x1d, 21, 256u + 20u, 2));
+      words.push_back(EncodeVop2(0x1d, 22, constant, 3));
+      words.push_back(EncodeVop2(0x1d, 23, constant, 4));
+      for (uint32_t i = 0; i < Values; ++i) {
+        const uint32_t offset = 64u + (branch * 2u + side) * 16u + i * 4u;
+        words.push_back(EncodeDs0(0x0d, offset)); // ds_write_b32 v[20 + i], v0
+        words.push_back(EncodeDs1(0, 20u + i, 0));
+      }
+    }
+    const auto taken = static_cast<uint32_t>(sides[0].size());
+    const auto other = static_cast<uint32_t>(sides[1].size());
+    emit({EncodeSopc(0x0a, 0, constant), EncodeSopp(0x04, taken + 1u)});
+    shader.insert(shader.end(), sides[0].begin(), sides[0].end());
+    emit({EncodeSopp(0x02, other)});
+    shader.insert(shader.end(), sides[1].begin(), sides[1].end());
+  }
+  emit({0xbf810000u});
+
+  const auto count_xors = [](std::span<const uint32_t> spirv) {
+    size_t count = 0;
+    for (size_t i = 5; i < spirv.size() && (spirv[i] >> 16u) != 0u; i += spirv[i] >> 16u) {
+      count += (spirv[i] & 0xffffu) == 198u; // OpBitwiseXor
+    }
+    return count;
+  };
+  // Kept alive so that each compilation allocates its instructions elsewhere.
+  std::vector<TestCompileResult> results;
+  for (uint32_t i = 0; i < 8u; ++i) {
+    results.push_back(RecompileForTest(shader, MakeCompileOptions(ShaderType::Compute)));
+    Check(results.back().program.blocks.size() >= 128u,
+          "shared-expression test shader is too small to share expressions");
+    Check(results.back().spirv == results.front().spirv,
+          "compiling the same shader again changed its SPIR-V");
+  }
+  CheckSpirvBinaryValidates(results.front().spirv);
+  // Shows that values moved at all. Sharing the dependent one takes a second pass, in any order.
+  Check(count_xors(results.front().spirv) == Branches * Values,
+        "repeated values, or a value that uses one, were not shared");
+}
+
 void TestNewShaderRecompilerCfgLoopBreakContinue() {
   const uint32_t shader[] = {
       EncodeSMovB32(0, 128),       // s0 = 0
@@ -14071,6 +14130,7 @@ int main() {
   TestNewShaderRecompilerStructuredU64Phi();
   TestNewShaderRecompilerCfgTerminalExitMergePS();
   TestNewShaderRecompilerCfgPostEndTargetMergePS();
+  TestSharedExpressionOrderIsStable();
   TestNewShaderRecompilerCfgLoopBreakContinue();
   TestNewShaderRecompilerCfgLoopHeaderDynamicScalarBufferLoadStructured();
   TestNewShaderRecompilerCfgLoopHeaderBufferLoadStructured();
