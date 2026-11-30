@@ -121,6 +121,8 @@ Known state:
     saved recipes while the title runs. With fast and async builds (the defaults), start-up no
     longer compiles stored pipelines that the driver cache lacks. They are built in the
     background, and a dispatch that cannot be skipped still waits for its own.
+    The store is now decoded on all warm-up threads: loading a 344 MB store took about 11 s
+    instead of 42 s (not a controlled comparison).
 - Objects no longer pop in and out in the intro and the cell. Deleting an unknown voice port used to
   succeed; the title treats that success as a reason to keep only a random half, quarter or eighth
   of its scene list each frame. Fixed for

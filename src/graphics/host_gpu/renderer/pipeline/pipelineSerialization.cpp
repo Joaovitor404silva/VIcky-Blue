@@ -15,12 +15,14 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <latch>
 #include <mutex>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <fmt/format.h>
+#include <numeric>
 #include <optional>
 #include <ranges>
 #include <thread>
@@ -136,6 +138,15 @@ bool NextFrame(std::span<const uint8_t>& records, std::vector<uint8_t>* raw) {
 	}
 	records = records.subspan(sizeof(frame) + compressed.size());
 	return true;
+}
+
+// The first whole frame of `records`, unchecked. Empty when it is cut short.
+std::span<const uint8_t> FirstFrame(std::span<const uint8_t> records) {
+	Frame frame;
+	if (records.size() < sizeof(frame)) return {};
+	std::memcpy(&frame, records.data(), sizeof(frame));
+	if (records.size() - sizeof(frame) < frame.compressed_size) return {};
+	return records.first(sizeof(frame) + frame.compressed_size);
 }
 
 std::vector<uint8_t> ReadWholeFile(const std::filesystem::path& path) {
@@ -478,8 +489,7 @@ void PipelineCache::WarmUp(const std::filesystem::path& path) {
 	    records.size() >= header.size() && std::ranges::equal(records.first(header.size()), header);
 	if (reusable) {
 		records = records.subspan(header.size());
-		while (LoadRecord(records)) {
-		}
+		records = records.subspan(LoadRecords(records));
 	}
 	const auto records_end = std::chrono::steady_clock::now();
 	// A damaged record ends the store; the records before it stay.
@@ -609,83 +619,136 @@ void PipelineCache::WarmUp(const std::filesystem::path& path) {
 	    std::chrono::duration_cast<std::chrono::milliseconds>(records_end - start).count()));
 }
 
-bool PipelineCache::LoadRecord(std::span<const uint8_t>& records) {
-	auto                 rest = records;
+struct PipelineCache::StoreRecord {
+	bool                               ok   = false; // Whole, undamaged and of a known type.
+	Record                             type = Record::Module;
+	ProgramKey                         key;
+	ShaderRecompiler::IR::ResourcePlan plan;
+	ShaderModule                       module;
+	GraphicsPipelineKey                graphics;
+	uint64_t                           layout_key = 0;
+	ShaderTessellationInputInfo        layout;
+};
+
+size_t PipelineCache::LoadRecords(std::span<const uint8_t> records) {
+	// Decoding decompresses a record, compiles its plan's walker and creates its shader module.
+	// A batch bounds the number of records (not their bytes) that are decoded but not added yet,
+	// and how many are decoded for nothing after a damaged one.
+	constexpr size_t BatchSize = 256;
+	// The cached-module trace is a debugging aid: it runs on this thread only.
+	const size_t threads =
+	    std::getenv("KYTY_PIPELINE_TRACE_CACHED") != nullptr ? 1u : WarmUpThreads();
+	size_t loaded = 0;
+	for (bool ok = true; ok;) {
+		std::vector<std::span<const uint8_t>> frames;
+		for (auto rest = records.subspan(loaded); frames.size() < BatchSize;) {
+			const auto frame = FirstFrame(rest);
+			if (frame.empty()) break;
+			frames.push_back(frame);
+			rest = rest.subspan(frame.size());
+		}
+		if (frames.empty()) break;
+		// The largest first, so that no thread starts a long one when the others are done.
+		std::vector<size_t> order(frames.size());
+		std::iota(order.begin(), order.end(), size_t {0});
+		std::ranges::sort(order, std::greater {}, [&](size_t i) { return frames[i].size(); });
+		std::vector<StoreRecord> decoded(frames.size());
+		Common::ParallelFor(frames.size(), threads, [&](size_t i) {
+			decoded[order[i]] = DecodeRecord(frames[order[i]]);
+		});
+		// In file order, up to the first bad one. The modules after it have no owner.
+		for (size_t i = 0; i < decoded.size(); i++) {
+			ok = ok && decoded[i].ok;
+			if (ok) {
+				AddRecord(std::move(decoded[i]));
+				loaded += frames[i].size();
+			} else {
+				m_graphics.device.destroyShaderModule(decoded[i].module.module, nullptr);
+			}
+		}
+	}
+	return loaded;
+}
+
+PipelineCache::StoreRecord PipelineCache::DecodeRecord(std::span<const uint8_t> frame) const {
+	StoreRecord          record;
 	std::vector<uint8_t> raw;
-	if (!NextFrame(rest, &raw)) {
-		return false;
+	if (!NextFrame(frame, &raw)) {
+		return record;
 	}
 	Reader     reader {raw};
-	auto       type     = Record::Module;
 	const auto complete = [&] { return reader.ok && reader.bytes.empty(); };
-	IoAll(reader, type);
-	switch (type) {
+	IoAll(reader, record.type);
+	switch (record.type) {
 		case Record::Module: {
-			ProgramKey            key;
+			auto&                 module = record.module;
 			std::vector<uint8_t>  plan;
-			ShaderModule          module;
 			std::vector<uint32_t> spirv;
-			IoKey(reader, key);
+			IoKey(reader, record.key);
 			IoAll(reader, plan);
 			IoModule(reader, module);
 			IoAll(reader, spirv);
 			if (!complete()) {
-				return false;
+				break;
 			}
-			if (TraceCachedComputeSpirv("before", key.stage, key.hash, module.id, spirv)) {
+			raw = std::vector<uint8_t>(); // Read in full: free it before the larger allocations.
+			if (!ShaderRecompiler::IR::LoadResourcePlan(plan, record.plan)) {
+				break;
+			}
+			plan = std::vector<uint8_t>();
+			if (TraceCachedComputeSpirv("before", record.key.stage, record.key.hash, module.id,
+			                            spirv)) {
 				CleanupSpirv(spirv, SpirvCleanupMode());
-				TraceCachedComputeSpirv("after", key.stage, key.hash, module.id, spirv);
-			}
-			const auto [program, inserted] = m_program_cache.try_emplace(std::move(key));
-			if (inserted &&
-			    !ShaderRecompiler::IR::LoadResourcePlan(plan, program->second.resource_plan)) {
-				m_program_cache.erase(program);
-				return false;
-			}
-			if (!inserted) {
-				// A later record's plan carries what the program learned since its first:
-				// lowered runtime layout threshold and grown table slots.
-				ShaderRecompiler::IR::ResourcePlan later;
-				if (!ShaderRecompiler::IR::LoadResourcePlan(plan, later)) return false;
-				ShaderRecompiler::IR::MergeRuntimeLayoutState(program->second.resource_plan, later);
+				TraceCachedComputeSpirv("after", record.key.stage, record.key.hash, module.id,
+				                        spirv);
 			}
 			module.module = CompileSPV(spirv, m_graphics.device);
-			SeedBufferLayoutClasses(program->second.specialization, module.specialization);
-			m_load_order.modules.emplace_back(&program->first, module.id);
-			program->second.modules.push_back(std::move(module));
+			record.ok     = true;
 			break;
 		}
-		case Record::GraphicsPipeline: {
-			GraphicsPipelineKey key;
-			reader.Raw(&key, sizeof(key));
-			if (!complete()) {
-				return false;
-			}
-			// WarmUp creates the pipeline once every record is loaded.
-			if (m_graphics_pipelines.try_emplace(key).second) m_load_order.graphics.push_back(key);
+		case Record::GraphicsPipeline:
+			reader.Raw(&record.graphics, sizeof(record.graphics));
+			record.ok = complete();
 			break;
-		}
-		case Record::TessellationLayout: {
-			uint64_t                    key = 0;
-			ShaderTessellationInputInfo layout;
-			IoAll(reader, key, layout);
-			if (!complete()) {
-				return false;
-			}
-			m_tess_layouts.try_emplace(key, layout);
+		case Record::TessellationLayout:
+			IoAll(reader, record.layout_key, record.layout);
+			record.ok = complete();
 			break;
-		}
-		case Record::Complete: {
-			if (!complete()) {
-				return false;
-			}
-			m_store_complete = true;
-			break;
-		}
-		default: return false;
+		case Record::Complete: record.ok = complete(); break;
+		default: break;
 	}
-	records = rest;
-	return true;
+	return record;
+}
+
+void PipelineCache::AddRecord(StoreRecord record) {
+	switch (record.type) {
+		case Record::Module: {
+			const auto [it, inserted] = m_program_cache.try_emplace(std::move(record.key));
+			auto& program             = it->second;
+			if (inserted) {
+				program.resource_plan = std::move(record.plan);
+			} else {
+				// A later record's plan carries what the program learned since its first:
+				// lowered runtime layout threshold and grown table slots.
+				ShaderRecompiler::IR::MergeRuntimeLayoutState(program.resource_plan, record.plan);
+			}
+			SeedBufferLayoutClasses(program.specialization, record.module.specialization);
+			m_load_order.modules.emplace_back(&it->first, record.module.id);
+			program.modules.push_back(std::move(record.module));
+			break;
+		}
+		case Record::GraphicsPipeline:
+			// WarmUp creates the pipeline once every record is loaded.
+			if (m_graphics_pipelines.try_emplace(record.graphics).second) {
+				m_load_order.graphics.push_back(record.graphics);
+			}
+			break;
+		case Record::TessellationLayout:
+			m_tess_layouts.try_emplace(record.layout_key, record.layout);
+			break;
+		case Record::Complete: m_store_complete = true; break;
+		default: break;
+	}
 }
 
 // Records are encoded here, since programs and modules change later.
@@ -911,7 +974,7 @@ bool PipelineCache::AdoptRecipeModule(const ProgramKey& key, RecipeBuilt built) 
 		ShaderRecompiler::IR::MergeRuntimeLayoutState(program->second.resource_plan, plan);
 	}
 	StoreModule(program->first, program->second, module.module, module.spirv);
-	// As for a module loaded from the store (LoadRecord).
+	// As for a module loaded from the store (AddRecord).
 	SeedBufferLayoutClasses(program->second.specialization, module.module.specialization);
 	program->second.modules.push_back(std::move(module.module));
 	return true;

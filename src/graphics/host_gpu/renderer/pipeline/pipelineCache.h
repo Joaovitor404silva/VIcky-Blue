@@ -422,7 +422,12 @@ private:
 
 	// pipelineSerialization.cpp
 	void WarmUp(const std::filesystem::path& path);
-	bool LoadRecord(std::span<const uint8_t>& records);
+	// Loads the records up to the first bad one, and returns the size of those loaded.
+	size_t LoadRecords(std::span<const uint8_t> records);
+	struct StoreRecord;
+	// Any thread.
+	[[nodiscard]] StoreRecord DecodeRecord(std::span<const uint8_t> frame) const;
+	void                      AddRecord(StoreRecord record);
 	void StoreModule(const ProgramKey& key, const Program& program, const ShaderModule& module,
 	                 const std::vector<uint32_t>& spirv);
 	// Also into the recipes, unless they come from there.
@@ -499,7 +504,7 @@ private:
 	// Marks the store as holding every recipe.
 	void StoreComplete();
 	bool m_store_complete = false;
-	// What LoadRecord loaded, in the order the title first used it. Only WarmUp uses it.
+	// What LoadRecords loaded, in the order the title first used it. Only WarmUp uses it.
 	struct {
 		std::vector<std::pair<const ProgramKey*, uint64_t>> modules; // Program, module id.
 		std::vector<GraphicsPipelineKey>                    graphics;
