@@ -169,7 +169,7 @@ const uint8_t* Scratch(const ResourcePlan& plan) {
 	return reinterpret_cast<const uint8_t*>(plan.srt_scratch.data());
 }
 
-thread_local const Xbyak::CodeGenerator* t_running_walker = nullptr;
+thread_local const Xbyak::CodeArray* t_running_walker = nullptr;
 
 class RuntimeValidator {
 public:
@@ -1564,14 +1564,45 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 	m_plan.srt_scratch.assign(m_plan.srt_captures / 8u + m_captures, 0u);
 	m_plan.srt_user_data = m_user_data;
 	c.readyRE();
-	EXIT_IF(Xbyak::GetError() != 0);
 }
 
 } // namespace
 
 void CompileSrtWalker(ResourcePlan& plan, std::span<const Value> values) {
-	plan.srt_code = std::make_unique<Xbyak::CodeGenerator>(4096, Xbyak::AutoGrow);
-	WalkerCompiler(plan, *plan.srt_code).Compile(values);
+	// Without exceptions, xbyak keeps writing past a code buffer that it could not grow.
+	struct Allocator final: Xbyak::MmapAllocator {
+		uint8_t* alloc(size_t size) override {
+			auto* result = Xbyak::MmapAllocator::alloc(size);
+#ifdef XBYAK_NO_EXCEPTION
+			if (result == nullptr) EXIT("could not allocate %zu bytes for an SRT walker\n", size);
+#endif
+			return result;
+		}
+	} allocator;
+	// A generator keeps its jump fixups and unused space until it is destroyed, so a plan keeps only
+	// a copy of the code. The code can be copied once its labels are resolved: it only jumps and
+	// calls within itself, with relative offsets, and has no RIP-relative data.
+	// Compiling changes the scratch layout, so the old walker must not outlive it. Xbyak keeps a
+	// thread's first error until it is cleared. These checks must also run in final builds.
+	const auto check = [](bool ok) {
+		if (!ok || Xbyak::GetError() != 0) {
+			EXIT("could not compile an SRT walker: xbyak error %d\n", static_cast<int>(Xbyak::GetError()));
+		}
+	};
+	plan.srt_code.reset();
+	Xbyak::ClearError();
+	Xbyak::CodeGenerator generator(4096, Xbyak::AutoGrow, &allocator);
+	check(true);
+	WalkerCompiler(plan, generator).Compile(values);
+	check(true);
+	// Protection covers whole pages, which the copy must not share with other allocations.
+	const size_t page = Xbyak::inner::getPageSize();
+	const size_t size = (generator.getSize() + page - 1u) / page * page;
+	auto code = std::make_unique<Xbyak::CodeArray>(size, Xbyak::DontSetProtectRWE);
+	check(true);
+	code->db(generator.getCode(), generator.getSize());
+	check(code->setProtectModeRE(false));
+	plan.srt_code = std::move(code);
 }
 
 bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<uint32_t>& flat,

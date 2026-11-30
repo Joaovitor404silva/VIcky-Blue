@@ -3,6 +3,8 @@
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "SrtWalkerTestMemory.h"
 
+#include <algorithm>
+#include <array>
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
@@ -319,6 +321,65 @@ void TestNativeNestedSrtRefresh() {
                       : std::array<uint32_t, 2>{0xfffffffcu, 0xffffu};
     Check(!MaterializeResources(bounded, {.user_data = base}, snapshot, specialization),
           "native SRT accepted address underflow or 48-bit overflow");
+  }
+}
+
+void TestLargeWalkerRunsFromItsCopy() {
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  constexpr uint32_t count = 600;
+  std::array<uint32_t, count> table{};
+  for (uint32_t i = 0; i < count; ++i) table[i] = 0x10000u + i;
+  auto program = SrtProgram(0u);
+  program.user_data_base = 4;
+  program.user_data_count = 2;
+  auto &block = *program.blocks[0];
+  const auto low = Value(&block.AppendNewInst(ValueOpcode::GetUserData, {Value(ScalarReg(4))}));
+  const auto high = Value(&block.AppendNewInst(ValueOpcode::GetUserData, {Value(ScalarReg(5))}));
+  auto *first = program.srt_reads[0].value.Instruction();
+  first->Arg(0).Instruction()->SetArg(0, low);
+  first->Arg(0).Instruction()->SetArg(1, high);
+  const auto root = first->Arg(0);
+  for (uint32_t i = 1; i < count; ++i) {
+    auto &read = block.AppendNewInst(ValueOpcode::LoadAddressU32,
+                                     {root, Value(i * 4u), Value(0u), Value(true)});
+    read.SetFlags(MemoryFlags{.index = 0});
+    program.srt_reads.push_back({Value(&read), i});
+  }
+#ifdef XBYAK_NO_EXCEPTION
+  {
+    // An unrelated error left on this thread must not fail the compile.
+    uint8_t byte = 0;
+    Xbyak::CodeGenerator full(1, &byte);
+    full.nop();
+    full.nop();
+    Check(Xbyak::GetError() != 0, "the fixture did not leave an xbyak error");
+  }
+#endif
+  auto plan = Extract(program);
+  Check(plan.srt_code != nullptr && plan.srt_code->getSize() > Xbyak::inner::getPageSize(),
+        "the walker does not need more than one page");
+  ResourceSnapshot snapshot;
+  ResourceSpecialization specialization;
+  const auto address = reinterpret_cast<uint64_t>(table.data());
+  const std::array<uint32_t, 2> user_data{static_cast<uint32_t>(address),
+                                          static_cast<uint32_t>(address >> 32u)};
+  Check(MaterializeResources(plan, {.user_data = user_data}, snapshot, specialization) &&
+            std::ranges::equal(snapshot.flattened_srt, table),
+        "a copied walker over one page read the wrong values");
+  {
+    // Every load faults, also past the first page, and must be recognized in the copied code.
+    uint32_t faults = 0;
+    FakeGuestMemory fake(+[](void *data, uint64_t address, std::span<uint32_t> words) {
+          ++*static_cast<uint32_t *>(data);
+          words[0] = static_cast<uint32_t>(address) ^ 0x5a5a0000u;
+          return true;
+        }, &faults);
+    const std::array<uint32_t, 2> fake_table{0x1000u, 0u};
+    std::vector<uint32_t> expected;
+    for (uint32_t i = 0; i < count; ++i) expected.push_back((0x1000u + i * 4u) ^ 0x5a5a0000u);
+    Check(MaterializeResources(plan, {.user_data = fake_table}, snapshot, specialization) &&
+              faults == count && snapshot.flattened_srt == expected,
+          "a faulting load in a copied walker was not recovered");
   }
 }
 
@@ -1652,6 +1713,7 @@ void DbgExitIfHandler(const char *, const char *, int) { std::abort(); }
 int main() {
   TestWalkerLoadsBypassSpecializationReader();
   TestNativeNestedSrtRefresh();
+  TestLargeWalkerRunsFromItsCopy();
   TestIntegerRuntimeValueFollowsSrtReads();
   TestSrtAliasesShareReads();
   TestUniformVectorDescriptorRead();
