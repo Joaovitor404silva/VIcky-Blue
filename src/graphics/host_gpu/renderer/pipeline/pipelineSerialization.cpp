@@ -954,8 +954,7 @@ PipelineCache::BuildRecipe(const GraphicContext& graphics, const Recipe& recipe,
 		                          recipe.specialization, {}, recipe.push_data);
 		return RecipeBuilt {.plan = std::move(plan), .module = std::move(module)};
 	} catch (...) {
-		// Resource tracking that fails (UnsupportedComputeShader) or anything else the
-		// recompiler throws leaves the program to compile at run time.
+		// Anything the recompiler throws leaves the program to compile at run time.
 		return std::nullopt;
 	}
 }
