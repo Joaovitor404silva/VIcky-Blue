@@ -31,6 +31,7 @@
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -195,7 +196,8 @@ struct DriverCaches {
 // Optimize: rebuild a Fast pipeline with its existing layouts.
 // LayoutOnly: create compute layouts without compiling. Speculative: compile using those layouts,
 // reporting failure so the real dispatch can fall back.
-enum class PipelineBuild { Full, Fast, Optimize, LayoutOnly, Speculative };
+// Cached: created only if that needs no compile, else left null, with its layouts.
+enum class PipelineBuild { Full, Fast, Optimize, LayoutOnly, Speculative, Cached };
 
 // The owning renderer serializes access, including saves while the GPU is running.
 // The input info the render path builds for a direct dispatch of the compute registers cs with
@@ -238,9 +240,9 @@ public:
 	// `module` is built in the background, which this starts; the dispatch is skipped meanwhile,
 	// as a draw is while its graphics pipeline builds. True when GetComputePipeline can go on.
 	bool ComputePipelineReady(const ShaderModule& module);
+	[[nodiscard]] bool AsyncCompute() const { return m_async_compute; }
 	const ShaderModule* GetComputeProgram(const HW::ComputeShaderInfo& regs,
 	                                      ShaderComputeInputInfo&      input_info);
-	[[nodiscard]] bool AsyncCompute() const { return m_async_compute; }
 
 	// Without `required`, a pipeline still building is returned empty and its draw is skipped,
 	// unless KYTY_ASYNC_GRAPHICS=0.
@@ -377,7 +379,7 @@ private:
 	// Records everything first created if a shader store is open, and writes the driver cache.
 	ShaderStoreWriter m_store;
 	// Each module's inputs, which outlive the store's recompiler build: a stale store is rebuilt
-	// from them at start-up (pipelineSerialization.cpp).
+	// from them, in the background with fast builds (pipelineSerialization.cpp).
 	ShaderStoreWriter m_recipes;
 
 	template <typename InputInfo>
@@ -437,6 +439,11 @@ private:
 	void RebuildFromRecipes(std::span<const std::vector<uint8_t>> recipes);
 	struct Recipe;
 	struct RecipeBuilt;
+	// A stored compute module without a pipeline, and its program's key in m_program_cache.
+	struct StoredCompute {
+		const ProgramKey*   key    = nullptr;
+		const ShaderModule* module = nullptr;
+	};
 	struct RecipeWarmup;
 	// Decodes module recipes (one per module id, in first-use order) and tessellation layouts.
 	// Graphics pipeline keys go into `graphics_keys` when given, else into m_graphics_pipelines.
@@ -452,10 +459,12 @@ private:
 	// A compute pipeline built with `module`, unless the cache has one.
 	void AdoptRecipeCompute(uint64_t id, Pipeline pipeline, const ShaderModule& module);
 	void DestroyLayouts(const Pipeline& pipeline);
-	// Rebuilds `recipes`, then `graphics` pipelines as their stages are built (from `recipes` or
-	// `loaded`), on background threads while the title runs. m_recipe_warmup is null otherwise.
+	// Rebuilds `recipes`, the compute pipelines of the `compute` modules, which the store had,
+	// and `graphics` pipelines as their stages are built (from `recipes` or `loaded`), on
+	// background threads while the title runs. m_recipe_warmup is null otherwise.
 	void StartRecipeWarmup(std::vector<Recipe> recipes, std::vector<GraphicsPipelineKey> graphics,
-	                       const ModuleMap& loaded, size_t skipped);
+	                       std::span<const StoredCompute> compute, const ModuleMap& loaded,
+	                       size_t skipped);
 	// Takes the finished background modules (of `only`, if given) and pipelines. Only where no
 	// module pointer into those programs is in use: adopting may grow a program's module list.
 	// Ends the rebuild once everything is taken.
@@ -467,13 +476,21 @@ private:
 	// For tests: waits until the background rebuild's workers end, without adopting anything.
 	// False on timeout.
 	bool WaitForRecipeWorkers(std::chrono::milliseconds timeout) const;
+	// Whether the rebuild builds the compute pipeline of module `module_id`, which has none in
+	// m_compute_pipelines. None: the caller has to. Pending: the first request moves it ahead of
+	// the other pipelines, if it has not started. Done: TakeRecipeCompute has it. Never waits.
+	enum class RecipeCompute : uint8_t { None, Pending, Done };
+	RecipeCompute RequestRecipeCompute(uint64_t module_id);
+	// Takes that pipeline from the rebuild, waiting if a worker is building it. Empty when the
+	// rebuild has none or has not started it, which leaves it to the caller.
+	Pipeline TakeRecipeCompute(uint64_t module_id);
 	// True when the rebuild delivers graphics pipeline `key` by itself; otherwise the caller
 	// builds it, and the rebuild leaves it.
 	bool ClaimRecipeGraphics(const GraphicsPipelineKey& key);
 	// Where the background rebuild is with the recipe of module `module_id`, for logs.
 	const char* RecipeState(uint64_t module_id) const;
-	// Moves the recipes of `key` to the front of the background rebuild. Never waits; true when
-	// none of them is still to be built.
+	// Moves the modules of `key` to the front of the background rebuild, and then their compute
+	// pipelines, even if the modules are taken. Never waits; true when no module is left to build.
 	bool QueueRecipes(const ProgramKey& key);
 	// Builds the pipeline of `module` on the optimizer pool, with the layouts `pipeline` has.
 	void StartComputeBuild(const Pipeline& pipeline, const ShaderModule& module, bool log_slow);
@@ -482,6 +499,13 @@ private:
 	// Marks the store as holding every recipe.
 	void StoreComplete();
 	bool m_store_complete = false;
+	// What LoadRecord loaded, in the order the title first used it. Only WarmUp uses it.
+	struct {
+		std::vector<std::pair<const ProgramKey*, uint64_t>> modules; // Program, module id.
+		std::vector<GraphicsPipelineKey>                    graphics;
+	} m_load_order;
+	// Pipelines the store has that the load did not create: not stored again once built.
+	std::unordered_set<GraphicsPipelineKey, GraphicsPipelineKeyHash> m_stored_graphics;
 	// Modules a rebuild made that the run already had; queued builds may use them until the end.
 	std::vector<vk::ShaderModule> m_recipe_orphans;
 	std::shared_ptr<RecipeWarmup> m_recipe_warmup;

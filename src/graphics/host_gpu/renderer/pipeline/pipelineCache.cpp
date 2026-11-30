@@ -1515,6 +1515,9 @@ const ShaderModule* PipelineCache::PrecompileComputeProgram(const ScannedDispatc
 	}
 
 	const auto id = module->id;
+	if (!m_compute_pipelines.contains(id) && RequestRecipeCompute(id) != RecipeCompute::None) {
+		return module;
+	}
 	auto [iter, inserted] = m_compute_pipelines.try_emplace(id);
 	if (!inserted) {
 		return module;
@@ -1575,6 +1578,11 @@ void PipelineCache::StartComputeBuild(const Pipeline& pipeline, const ShaderModu
 
 bool PipelineCache::ComputePipelineReady(const ShaderModule& module) {
 	if (!m_async_compute) return true;
+	if (!m_compute_pipelines.contains(module.id)) {
+		const auto recipe = RequestRecipeCompute(module.id);
+		if (recipe == RecipeCompute::Pending) m_last_cold_build = std::chrono::steady_clock::now();
+		if (recipe != RecipeCompute::None) return recipe == RecipeCompute::Done;
+	}
 	auto [iter, inserted] = m_compute_pipelines.try_emplace(module.id);
 	auto& pipeline        = iter->second;
 	if (!inserted) {
@@ -1988,6 +1996,26 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
 		}
 	}
 
+	const char* recipe = RecipeState(module.id); // Before the rebuild gives its pipeline up.
+	{
+		const auto start = std::chrono::steady_clock::now();
+		const auto taken = TakeRecipeCompute(module.id);
+		const auto ms    = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - start)
+                            .count();
+		if (ms >= 100) {
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "compute pipeline wait on the render thread: {} ms, {:016x} (recipe), "
+			    "shader=0x{:016x}, needed for: {}\n",
+			    ms, module.id, module.info.shader_hash, NeededFor(input_info, m_async_compute)));
+		}
+		if (taken.pipeline != nullptr) {
+			AdoptRecipeCompute(module.id, taken, module); // Fills this still empty slot.
+			CheckpointDriverCache();
+			return pipeline;
+		}
+	}
+
 	if (graphics_debug_dump_enabled()) {
 		ShaderDbgDumpInputInfo(input_info);
 	}
@@ -1997,7 +2025,6 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
 		                                         Common::DebugCounters::Counter::PipelineCreateNs,
 		                                         Common::DebugCounters::Peak::PipelineCreateNs);
 		const auto start = std::chrono::steady_clock::now();
-		const char* recipe = RecipeState(module.id);
 		CreatePipelineInternal(m_graphics, pipeline, module, m_driver_caches, FirstBuild());
 		LogSlowPipeline("compute", pipeline, std::array<const ShaderModule*, 1> {&module}, start);
 		if (std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(100)) {

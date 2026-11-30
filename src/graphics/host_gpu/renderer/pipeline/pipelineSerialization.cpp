@@ -274,22 +274,27 @@ struct PipelineCache::RecipeBuilt {
 	BuiltModule                        module;
 };
 
-// Background rebuild of a stale or unfinished store, in the order the title first used things.
+// Background builds of what a stale or unfinished store lacks, and of stored pipelines that the
+// load could not create without a compile, in the order the title first used things.
 // Each recipe is claimed once, by a worker or by the render thread when it needs that program
 // first, so no module is compiled twice and none is waited for longer than its own build. A
 // recorded graphics pipeline is built as soon as its last stage module is, not after all modules.
 struct PipelineCache::RecipeWarmup {
 	enum class State : uint8_t { Queued, Building, Done, Adopted };
+	// None: no module, or not a compute one. Taken: the render thread has it or builds it.
+	enum class ComputeState : uint8_t { None, Queued, Building, Done, Taken };
 	struct Item {
 		Recipe recipe;
 		State  state = State::Queued;
 		// Written once, before Done; then `built` is the render thread's, and `module` is read
-		// by graphics builds of the workers.
+		// by pipeline builds of the workers.
 		std::optional<RecipeBuilt>  built;
 		std::optional<ShaderModule> module;
-		Pipeline                    compute; // Built by the worker that built the module.
+		Pipeline                    compute; // Set while `compute_state` is Done.
+		ComputeState                compute_state = ComputeState::None;
 		std::vector<uint32_t>       dependents; // Graphics pipelines waiting for this module.
-		bool                        urgent = false; // In `urgent`.
+		bool                        urgent = false; // A skipped draw or a lookahead needs it.
+		bool                        compute_requested = false; // A dispatch needs its pipeline.
 	};
 	// Taken: the render thread builds it itself. Dead: a stage failed to build.
 	enum class GraphicsState : uint8_t { Waiting, Ready, Building, Done, Taken, Dead };
@@ -301,22 +306,29 @@ struct PipelineCache::RecipeWarmup {
 	};
 	struct KeyItems {
 		std::vector<uint32_t> items;
-		bool                  taken = false; // All adopted; only the render thread uses it.
+		// Only the render thread uses these.
+		bool taken  = false; // All adopted.
+		bool queued = false; // QueueRecipes has nothing left to do.
 	};
 	struct GraphicsBuilt {
 		GraphicsPipelineKey key;
 		Pipeline            pipeline; // Null when the build failed.
 	};
 
-	// Immutable once the workers start.
+	// Immutable once the workers start, but for item states and `by_id`.
 	std::vector<Item>                                                           items;
 	std::vector<Graphics>                                                       graphics;
 	std::unordered_map<ProgramKey, KeyItems, ProgramKeyHash> by_key;
 	std::unordered_map<GraphicsPipelineKey, uint32_t, GraphicsPipelineKeyHash> graphics_index;
+	// By recipe id, and once adopted by the id of the rebuilt module, which can differ. Only the
+	// render thread uses it.
 	std::unordered_map<uint64_t, uint32_t>                                      by_id;
 	// Stages the store already had, copied: the program cache's own may move.
 	std::unordered_map<uint64_t, ShaderModule> loaded;
 	size_t compute_items = 0; // Items before it are compute ones.
+	// Items before it are modules the store had, Adopted from the start: only their compute
+	// pipelines are built. They have no recipe.
+	size_t stored = 0;
 
 	// Under `mutex`: item and graphics states, and everything below but `pending`.
 	std::mutex                 mutex;
@@ -325,22 +337,74 @@ struct PipelineCache::RecipeWarmup {
 	size_t                     in_flight = 0; // Items Building.
 	size_t                     workers_left = 0;
 	std::deque<uint32_t>       ready_graphics;
-	std::deque<uint32_t>       urgent; // Items a skipped dispatch needs: built before the others.
+	std::deque<uint32_t>       urgent; // Items a skipped draw or a lookahead needs: built first.
+	// Items whose compute pipeline is Queued, but for stale entries: at most three per item.
+	// Built in this order: the exact pipelines a dispatch or a lookahead asked for, then every
+	// variant of the programs a lookahead saw, then the rest.
+	std::deque<uint32_t>       requested_compute;
+	std::deque<uint32_t>       urgent_compute;
+	std::deque<uint32_t>       ready_compute;
+	size_t                     compute_building = 0; // Workers building compute pipelines.
+	std::vector<uint32_t>      finished_compute; // Was Done when added; may be Taken since.
 	std::vector<uint32_t>      finished; // Done, not adopted.
 	std::vector<GraphicsBuilt> finished_graphics;
 	size_t                     adopted        = 0;
 	size_t                     built          = 0;
-	size_t                     skipped        = 0;
+	size_t                     skipped        = 0; // Recipes that did not parse, too.
+	size_t                     done           = 0; // Items Done or Adopted.
+	size_t                     compute_built  = 0;
 	size_t                     graphics_built = 0;
 	bool                       stop           = false;
+	std::chrono::steady_clock::time_point last_report = std::chrono::steady_clock::now();
 	// What the render thread has to take, read without the lock: finished items and pipelines,
 	// plus one when the last worker ends.
 	std::atomic<size_t> pending {0};
 	std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
 	std::vector<std::thread>              workers;
 
-	// Marks item `i` Done and releases the graphics pipelines that waited only for it. Locked.
-	void Finish(uint32_t i, std::optional<RecipeBuilt> result, Pipeline compute) {
+	// A progress line, if none was made for 15 seconds, for WriteReport without the lock. Under
+	// `mutex`.
+	std::string Report() {
+		const auto now = std::chrono::steady_clock::now();
+		if (now - last_report < std::chrono::seconds(15)) return {};
+		last_report = now;
+		return fmt::format(
+		    "Shader cache: rebuilt {} of {} modules, {} compute and {} of {} graphics pipelines\n",
+		    done - stored, items.size() - stored, compute_built, graphics_built, graphics.size());
+	}
+	static void WriteReport(const std::string& report) {
+		if (!report.empty()) Log::WriteToConsoleAndLog(report);
+	}
+
+	// Keeps the built compute pipeline of item `i`. Under `mutex`.
+	void KeepCompute(uint32_t i, Pipeline pipeline) {
+		auto& item         = items[i];
+		item.compute       = pipeline;
+		item.compute_state = ComputeState::Done;
+		compute_built += pipeline.pipeline != nullptr ? 1u : 0u;
+		finished_compute.push_back(i);
+		pending.fetch_add(1, std::memory_order_release);
+	}
+
+	// Takes the next compute pipeline to build from `queue`. Under `mutex`.
+	bool NextCompute(std::deque<uint32_t>& queue, uint32_t& index) {
+		while (!queue.empty()) {
+			index = queue.front();
+			queue.pop_front();
+			if (items[index].compute_state == ComputeState::Queued) {
+				items[index].compute_state = ComputeState::Building;
+				return true;
+			}
+		}
+		return false;
+	}
+
+	// Marks item `i` Done and releases the pipelines that waited only for it. A compute module's
+	// pipeline is queued for the workers, unless it comes along in `compute`: the module is not
+	// held back for a driver build of many seconds that its program may not even need. Takes the
+	// lock itself.
+	void Finish(uint32_t i, std::optional<RecipeBuilt> result, Pipeline compute = {}) {
+		std::string report;
 		{
 			std::lock_guard lock(mutex);
 			auto& item = items[i];
@@ -351,8 +415,15 @@ struct PipelineCache::RecipeWarmup {
 			} else {
 				skipped++;
 			}
-			item.compute = compute;
-			item.state   = State::Done;
+			if (compute.pipeline != nullptr) {
+				KeepCompute(i, compute);
+			} else if (item.module && item.module->info.stage == ShaderType::Compute &&
+			           item.compute_state == ComputeState::None) {
+				item.compute_state = ComputeState::Queued;
+				(item.urgent ? urgent_compute : ready_compute).push_back(i);
+			}
+			item.state = State::Done;
+			done++;
 			in_flight--;
 			finished.push_back(i);
 			pending.fetch_add(1, std::memory_order_release);
@@ -366,8 +437,10 @@ struct PipelineCache::RecipeWarmup {
 					ready_graphics.push_back(d);
 				}
 			}
+			report = Report();
 		}
 		changed.notify_all();
+		WriteReport(report);
 	}
 
 	// The stage modules of graphics pipeline `g`, all built.
@@ -396,7 +469,7 @@ void PipelineCache::WarmUp(const std::filesystem::path& path) {
 	const auto start = std::chrono::steady_clock::now();
 	const auto bytes = ReadWholeFile(path);
 	Log::WriteToConsoleAndLog(fmt::format(
-	    "Shader cache: compiling shaders and pipelines from {} ({:.1f} MB) with {} threads\n",
+	    "Shader cache: loading shaders and pipelines from {} ({:.1f} MB) with {} threads\n",
 	    Common::PathToString(path), static_cast<double>(bytes.size()) / 1'000'000.0,
 	    WarmUpThreads()));
 	auto       records = std::span<const uint8_t>(bytes);
@@ -408,6 +481,7 @@ void PipelineCache::WarmUp(const std::filesystem::path& path) {
 		while (LoadRecord(records)) {
 		}
 	}
+	const auto records_end = std::chrono::steady_clock::now();
 	// A damaged record ends the store; the records before it stay.
 	m_store.Open(path, header, reusable ? bytes.size() - records.size() : 0);
 	// A store missing recipes (stale, or left by a run that ended before its rebuild did) has
@@ -431,26 +505,56 @@ void PipelineCache::WarmUp(const std::filesystem::path& path) {
 
 	const auto modules = MapModules();
 	const auto first_build = FirstBuild();
+	// In the background mode the title does not wait for compiles here: only what needs none is
+	// created, and the rest is built while the title runs. A kind with its async builds off is
+	// still built here, in parallel: later each pipeline would be built alone when needed.
+	const bool defer_graphics = background && m_async_graphics;
+	const bool defer_compute  = background && m_async_compute;
+	const auto graphics_build = defer_graphics ? PipelineBuild::Cached : first_build;
+	const auto compute_build  = defer_compute ? PipelineBuild::Cached : first_build;
 	std::vector<Common::UniqueFunction<void>> jobs;
 	jobs.reserve(m_graphics_pipelines.size() + modules.size());
 	for (auto& node: m_graphics_pipelines) {
-		jobs.emplace_back([this, &modules, &node, first_build] {
-			CreateGraphicsPipeline(node.second, node.first, modules, first_build);
+		jobs.emplace_back([this, &modules, &node, graphics_build] {
+			CreateGraphicsPipeline(node.second, node.first, modules, graphics_build);
 		});
 	}
 	// A compute pipeline depends only on its module.
 	for (const auto* module: modules | std::views::values) {
 		if (module != nullptr && module->info.stage == ShaderType::Compute) {
-			jobs.emplace_back([this, module, first_build,
+			jobs.emplace_back([this, module, compute_build,
 			                   &pipeline = m_compute_pipelines[module->id]] {
-				CreatePipelineInternal(m_graphics, pipeline, *module, m_driver_caches, first_build);
+				CreatePipelineInternal(m_graphics, pipeline, *module, m_driver_caches, compute_build);
 			});
 		}
 	}
 	Common::ParallelFor(jobs.size(), WarmUpThreads(), [&](size_t i) { jobs[i](); });
-	// A key with a stage missing from the store keeps no pipeline.
+	// What would have needed a compile, in first-use order. A key with a stage missing from the
+	// store keeps no pipeline either, and the background builds leave it out if no recipe
+	// provides that stage.
+	std::vector<GraphicsPipelineKey> uncached_graphics;
+	std::vector<StoredCompute>       uncached_compute;
+	for (const auto& key: m_load_order.graphics) {
+		const auto found = m_graphics_pipelines.find(key);
+		if (found == m_graphics_pipelines.end() || found->second.pipeline != nullptr) continue;
+		DestroyLayouts(found->second);
+		m_graphics_pipelines.erase(found);
+		m_stored_graphics.insert(key);
+		if (defer_graphics) uncached_graphics.push_back(key);
+	}
+	// Without a store to load, RebuildFromRecipes can leave keys of its own.
 	std::erase_if(m_graphics_pipelines,
 	              [](const auto& entry) { return entry.second.pipeline == nullptr; });
+	if (defer_compute) {
+		for (const auto& [key, id]: m_load_order.modules) {
+			const auto found = m_compute_pipelines.find(id);
+			if (found == m_compute_pipelines.end() || found->second.pipeline != nullptr) continue;
+			DestroyLayouts(found->second);
+			m_compute_pipelines.erase(found);
+			uncached_compute.push_back({key, modules.at(id)});
+		}
+	}
+	m_load_order = {};
 	if (first_build == PipelineBuild::Fast) {
 		for (auto& [key, pipeline]: m_graphics_pipelines) {
 			if (!pipeline.unoptimized) continue;
@@ -482,21 +586,27 @@ void PipelineCache::WarmUp(const std::filesystem::path& path) {
 	if (!m_graphics_pipelines.empty() || !m_compute_pipelines.empty()) {
 		CheckpointDriverCache();
 	}
-	if (rebuild && background) {
+	const auto uncached = uncached_graphics.size() + uncached_compute.size();
+	if (background && (rebuild || uncached != 0)) {
 		// What the store already has is not built again.
 		std::erase_if(pending, [&](const Recipe& recipe) { return modules.contains(recipe.id); });
 		std::erase_if(pending_graphics, [&](const GraphicsPipelineKey& key) {
 			return m_graphics_pipelines.contains(key);
 		});
-		StartRecipeWarmup(std::move(pending), std::move(pending_graphics), modules, parse_skipped);
+		pending_graphics.insert(pending_graphics.begin(), uncached_graphics.begin(),
+		                        uncached_graphics.end());
+		StartRecipeWarmup(std::move(pending), std::move(pending_graphics), uncached_compute,
+		                  modules, parse_skipped);
 	}
 	Log::WriteToConsoleAndLog(fmt::format(
-	    "Shader cache: loaded {} programs, {} modules, {} pipelines in {} ms\n",
+	    "Shader cache: loaded {} programs, {} modules, {} pipelines ({} not cached) in {} ms, "
+	    "{} ms of it for the records\n",
 	    m_program_cache.size(), modules.size() - 1,
-	    m_graphics_pipelines.size() + m_compute_pipelines.size(),
+	    m_graphics_pipelines.size() + m_compute_pipelines.size(), uncached,
 	    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
 	                                                          start)
-	        .count()));
+	        .count(),
+	    std::chrono::duration_cast<std::chrono::milliseconds>(records_end - start).count()));
 }
 
 bool PipelineCache::LoadRecord(std::span<const uint8_t>& records) {
@@ -541,6 +651,7 @@ bool PipelineCache::LoadRecord(std::span<const uint8_t>& records) {
 			}
 			module.module = CompileSPV(spirv, m_graphics.device);
 			SeedBufferLayoutClasses(program->second.specialization, module.specialization);
+			m_load_order.modules.emplace_back(&program->first, module.id);
 			program->second.modules.push_back(std::move(module));
 			break;
 		}
@@ -551,7 +662,7 @@ bool PipelineCache::LoadRecord(std::span<const uint8_t>& records) {
 				return false;
 			}
 			// WarmUp creates the pipeline once every record is loaded.
-			m_graphics_pipelines.try_emplace(key);
+			if (m_graphics_pipelines.try_emplace(key).second) m_load_order.graphics.push_back(key);
 			break;
 		}
 		case Record::TessellationLayout: {
@@ -593,7 +704,7 @@ void PipelineCache::StoreModule(const ProgramKey& key, const Program& program,
 }
 
 void PipelineCache::StorePipeline(const GraphicsPipelineKey& key, bool recipe) {
-	if (!m_store) {
+	if (!m_store || m_stored_graphics.contains(key)) {
 		return;
 	}
 	Writer record;
@@ -842,7 +953,7 @@ void PipelineCache::RebuildFromRecipes(std::span<const std::vector<uint8_t>> rec
 }
 
 void PipelineCache::StoreComplete() {
-	if (!m_store) return;
+	if (!m_store || m_store_complete) return;
 	Writer record;
 	IoAll(record, Record::Complete);
 	m_store.Append(std::move(record.bytes));
@@ -851,6 +962,7 @@ void PipelineCache::StoreComplete() {
 
 void PipelineCache::StartRecipeWarmup(std::vector<Recipe> recipes,
                                       std::vector<GraphicsPipelineKey> graphics,
+                                      std::span<const StoredCompute> compute,
                                       const ModuleMap& loaded, size_t skipped) {
 	using GraphicsState = RecipeWarmup::GraphicsState;
 	auto warmup     = std::make_shared<RecipeWarmup>();
@@ -860,10 +972,24 @@ void PipelineCache::StartRecipeWarmup(std::vector<Recipe> recipes,
 	const auto compute_end = std::stable_partition(recipes.begin(), recipes.end(), [](const Recipe& r) {
 		return r.key.stage == ShaderType::Compute;
 	});
-	warmup->compute_items = static_cast<size_t>(compute_end - recipes.begin());
-	warmup->items.reserve(recipes.size());
+	warmup->stored  = compute.size();
+	warmup->done    = compute.size();
+	warmup->adopted = compute.size();
+	warmup->compute_items =
+	    compute.size() + static_cast<size_t>(compute_end - recipes.begin());
+	warmup->items.reserve(compute.size() + recipes.size());
 	auto& by_id = warmup->by_id;
-	by_id.reserve(recipes.size());
+	by_id.reserve(compute.size() + recipes.size());
+	for (const auto& [key, module]: compute) {
+		const auto index = static_cast<uint32_t>(warmup->items.size());
+		warmup->by_key[*key].items.push_back(index);
+		auto&      item  = warmup->items.emplace_back();
+		item.state         = RecipeWarmup::State::Adopted;
+		item.module        = *module;
+		item.compute_state = RecipeWarmup::ComputeState::Queued;
+		warmup->ready_compute.push_back(index);
+		by_id.emplace(module->id, index);
+	}
 	for (auto& recipe: recipes) {
 		const auto index = static_cast<uint32_t>(warmup->items.size());
 		warmup->by_key[recipe.key].items.push_back(index);
@@ -874,6 +1000,7 @@ void PipelineCache::StartRecipeWarmup(std::vector<Recipe> recipes,
 	// stage in neither is left to the run.
 	warmup->graphics.reserve(graphics.size());
 	for (const auto& key: graphics) {
+		if (warmup->graphics_index.contains(key)) continue;
 		RecipeWarmup::Graphics entry {.key = key};
 		bool                   complete = true;
 		for (size_t s = 0; s < entry.items.size() && complete; s++) {
@@ -913,9 +1040,10 @@ void PipelineCache::StartRecipeWarmup(std::vector<Recipe> recipes,
 	warmup->workers_left = threads;
 	const auto build     = FirstBuild();
 	Log::WriteToConsoleAndLog(fmt::format(
-	    "Shader cache: rebuilding {} modules ({} compute) and {} graphics pipelines from recipes in the "
-	    "background with {} threads\n",
-	    warmup->items.size(), warmup->compute_items, warmup->graphics.size(), threads));
+	    "Shader cache: rebuilding {} modules ({} compute), {} stored modules' compute pipelines and "
+	    "{} graphics pipelines in the background with {} threads\n",
+	    warmup->items.size() - warmup->stored, warmup->compute_items - warmup->stored,
+	    warmup->stored, warmup->graphics.size(), threads));
 
 	// Raw pointers: the cache joins the workers before it releases these.
 	auto* state        = warmup.get();
@@ -924,10 +1052,11 @@ void PipelineCache::StartRecipeWarmup(std::vector<Recipe> recipes,
 	for (size_t t = 0; t < threads; t++) {
 		warmup->workers.emplace_back([=] {
 			using State = RecipeWarmup::State;
+			enum class Job : uint8_t { Module, Compute, Graphics };
 			Common::Thread::LowerCurrentThreadPriority();
 			for (;;) {
-				bool     module_job = false;
-				uint32_t index      = 0;
+				Job      job   = Job::Graphics;
+				uint32_t index = 0;
 				{
 					std::unique_lock lock(state->mutex);
 					bool             found = false;
@@ -940,13 +1069,37 @@ void PipelineCache::StartRecipeWarmup(std::vector<Recipe> recipes,
 							index                 = u;
 							state->items[u].state = State::Building;
 							state->in_flight++;
-							module_job = true;
-							found      = true;
+							job   = Job::Module;
+							found = true;
 						}
 						if (found) break;
 						while (state->next < state->items.size() &&
 						       state->items[state->next].state != State::Queued) {
 							state->next++;
+						}
+						// Then compute pipelines, which can take many seconds each. With
+						// several workers, one does none of them while a module is Queued:
+						// skipped draws wait for their modules. Pipelines not asked for
+						// themselves leave at least half of the workers free while a compute
+						// module is: a program whose modules are missing has the render thread
+						// build them. A lone worker builds the pipelines first. A worker that
+						// these limits stop always has other work, so none sleeps because of
+						// them.
+						const size_t limit =
+						    state->next < state->items.size() ? std::max<size_t>(threads - 1u, 1u)
+						                                      : threads;
+						const size_t other_limit = state->next < state->compute_items
+						                               ? std::max<size_t>(threads / 2u, 1u)
+						                               : limit;
+						if ((state->compute_building < limit &&
+						     state->NextCompute(state->requested_compute, index)) ||
+						    (state->compute_building < other_limit &&
+						     (state->NextCompute(state->urgent_compute, index) ||
+						      state->NextCompute(state->ready_compute, index)))) {
+							state->compute_building++;
+							job   = Job::Compute;
+							found = true;
+							break;
 						}
 						// Then a ready pipeline: its modules were needed at about this point.
 						if (state->next >= state->compute_items && !state->ready_graphics.empty()) {
@@ -962,8 +1115,8 @@ void PipelineCache::StartRecipeWarmup(std::vector<Recipe> recipes,
 							index = static_cast<uint32_t>(state->next++);
 							state->items[index].state = State::Building;
 							state->in_flight++;
-							module_job = true;
-							found      = true;
+							job   = Job::Module;
+							found = true;
 							break;
 						}
 						// Modules the render thread builds can still release pipelines.
@@ -972,24 +1125,37 @@ void PipelineCache::StartRecipeWarmup(std::vector<Recipe> recipes,
 					}
 					if (!found) break;
 				}
-				if (module_job) {
-					auto     result = BuildRecipe(*graphics_ctx, state->items[index].recipe, 0);
-					Pipeline compute;
-					if (result && result->module.module.info.stage == ShaderType::Compute) {
-						CreatePipelineInternal(*graphics_ctx, compute, result->module.module,
-						                       driver_caches, build);
-					}
-					state->Finish(index, std::move(result), compute);
+				if (job == Job::Module) {
+					state->Finish(index, BuildRecipe(*graphics_ctx, state->items[index].recipe, 0));
 					continue;
 				}
 				Pipeline pipeline;
+				if (job == Job::Compute) {
+					CreatePipelineInternal(*graphics_ctx, pipeline, *state->items[index].module,
+					                       driver_caches, build);
+					std::string report;
+					{
+						std::lock_guard lock(state->mutex);
+						state->compute_building--;
+						state->KeepCompute(index, pipeline);
+						report = state->Report();
+					}
+					state->changed.notify_all();
+					RecipeWarmup::WriteReport(report);
+					continue;
+				}
 				CreatePipelineInternal(*graphics_ctx, pipeline, state->graphics[index].key,
 				                       state->Stages(index), driver_caches, build);
-				std::lock_guard lock(state->mutex);
-				state->graphics[index].state = GraphicsState::Done;
-				state->finished_graphics.push_back({state->graphics[index].key, pipeline});
-				state->graphics_built += pipeline.pipeline != nullptr ? 1u : 0u;
-				state->pending.fetch_add(1, std::memory_order_release);
+				std::string report;
+				{
+					std::lock_guard lock(state->mutex);
+					state->graphics[index].state = GraphicsState::Done;
+					state->finished_graphics.push_back({state->graphics[index].key, pipeline});
+					state->graphics_built += pipeline.pipeline != nullptr ? 1u : 0u;
+					state->pending.fetch_add(1, std::memory_order_release);
+					report = state->Report();
+				}
+				RecipeWarmup::WriteReport(report);
 			}
 			{
 				std::lock_guard lock(state->mutex);
@@ -997,8 +1163,8 @@ void PipelineCache::StartRecipeWarmup(std::vector<Recipe> recipes,
 					state->pending.fetch_add(1, std::memory_order_release);
 					Log::WriteToConsoleAndLog(fmt::format(
 					    "Shader cache: background rebuild finished: {} modules ({} skipped), {} "
-					    "graphics pipelines in {} ms\n",
-					    state->built, state->skipped, state->graphics_built,
+					    "compute and {} graphics pipelines in {} ms\n",
+					    state->built, state->skipped, state->compute_built, state->graphics_built,
 					    std::chrono::duration_cast<std::chrono::milliseconds>(
 					        std::chrono::steady_clock::now() - state->start)
 					        .count()));
@@ -1054,13 +1220,16 @@ void PipelineCache::AdoptRecipeWarmup(const ProgramKey* only) {
 			if (only != nullptr && !(item.recipe.key == *only)) return false;
 			item.state = State::Adopted;
 			taken.push_back(i);
-			if (item.compute.pipeline != nullptr) {
-				computes.emplace_back(i, item.compute);
-				item.compute = {};
-			}
 			return true;
 		});
 		// A pipeline is no module pointer: it can be taken at any lookup.
+		for (const auto i: warmup->finished_compute) {
+			auto& item = warmup->items[i];
+			if (item.compute_state != RecipeWarmup::ComputeState::Done) continue;
+			item.compute_state = RecipeWarmup::ComputeState::Taken;
+			computes.emplace_back(i, std::exchange(item.compute, {}));
+		}
+		warmup->finished_compute.clear();
 		graphics.swap(warmup->finished_graphics);
 		warmup->adopted += taken.size();
 		complete = warmup->workers_left == 0 && warmup->finished.empty() &&
@@ -1070,6 +1239,7 @@ void PipelineCache::AdoptRecipeWarmup(const ProgramKey* only) {
 	for (const auto i: taken) {
 		auto& item = warmup->items[i];
 		if (!item.built) continue;
+		if (i < warmup->compute_items) warmup->by_id.try_emplace(item.module->id, i);
 		const auto handle = item.built->module.module.module;
 		if (!AdoptRecipeModule(item.recipe.key, std::move(*item.built))) {
 			// The run built this module itself. Copies of it may sit in queued builds.
@@ -1079,6 +1249,10 @@ void PipelineCache::AdoptRecipeWarmup(const ProgramKey* only) {
 	}
 	bool created = !computes.empty();
 	for (auto& [i, pipeline]: computes) {
+		if (pipeline.pipeline == nullptr) {
+			DestroyLayouts(pipeline);
+			continue;
+		}
 		const auto& module = *warmup->items[i].module;
 		AdoptRecipeCompute(module.id, pipeline, module);
 	}
@@ -1123,10 +1297,10 @@ void PipelineCache::AdoptRecipeWarmup(const ProgramKey* only) {
 	}
 	if (created) CheckpointDriverCache();
 	if (complete) {
-		// Every recipe is in the store now: the next run loads it and rebuilds nothing.
+		// Every recipe is in the store now: the next run rebuilds no module.
 		StopRecipeWarmup();
+		if (!m_store_complete) Log::WriteToConsoleAndLog("Shader cache: store complete\n");
 		StoreComplete();
-		Log::WriteToConsoleAndLog("Shader cache: store complete\n");
 	}
 }
 
@@ -1134,23 +1308,28 @@ bool PipelineCache::QueueRecipes(const ProgramKey& key) {
 	auto* warmup = m_recipe_warmup.get();
 	if (warmup == nullptr) return true;
 	const auto found = warmup->by_key.find(key);
-	if (found == warmup->by_key.end() || found->second.taken) return true;
-	using State = RecipeWarmup::State;
+	if (found == warmup->by_key.end() || found->second.queued) return true;
+	using State        = RecipeWarmup::State;
+	using ComputeState = RecipeWarmup::ComputeState;
 	bool ready  = true;
 	bool queued = false;
 	{
 		std::lock_guard lock(warmup->mutex);
 		for (const auto i: found->second.items) {
 			auto& item = warmup->items[i];
-			if (item.state >= State::Done) continue;
-			ready = false;
-			if (item.state == State::Queued && !item.urgent) {
-				item.urgent = true;
+			if (item.state < State::Done) ready = false;
+			// Once per item. One being built gets its pipeline queued as urgent when it is done.
+			if (std::exchange(item.urgent, true)) continue;
+			if (item.state == State::Queued) {
 				warmup->urgent.push_back(i);
+				queued = true;
+			} else if (item.compute_state == ComputeState::Queued) {
+				warmup->urgent_compute.push_back(i);
 				queued = true;
 			}
 		}
 	}
+	found->second.queued = ready; // All are done, and their pipelines urgent.
 	if (queued) warmup->changed.notify_all();
 	return ready;
 }
@@ -1162,16 +1341,19 @@ bool PipelineCache::AwaitRecipes(const ProgramKey& key) {
 	if (found == warmup->by_key.end() || found->second.taken) return true;
 	using State      = RecipeWarmup::State;
 	const auto& list = found->second.items;
-	// A lookahead never waits: its recipes are built ahead of the others, modules and compute
-	// pipelines, so that the dispatch it saw finds them. Unless KYTY_ASYNC_GRAPHICS=0, a draw is
-	// skipped until the workers have built them; draws are skipped for their pipelines anyway. A
-	// dispatch waits: what it writes decides whether it may be skipped, and only its module tells.
+	// A lookahead never waits: its modules are built ahead of the others, and then their compute
+	// pipelines. Unless KYTY_ASYNC_GRAPHICS=0, a draw is skipped until the workers have
+	// built its modules; draws are skipped for their pipelines anyway. A dispatch waits for its
+	// modules: what it writes decides whether it may be skipped, and only its module tells. It
+	// does not wait here for their pipelines, but without async compute builds those of the
+	// modules it builds.
 	if (m_speculative || (m_async_graphics && key.stage != ShaderType::Compute)) {
 		if (!QueueRecipes(key)) return false;
 		found->second.taken = true; // First: adopting may end the rebuild.
 		AdoptRecipeWarmup(&key);
 		return true;
 	}
+	const auto            start = std::chrono::steady_clock::now();
 	std::vector<uint32_t> claimed;
 	{
 		std::lock_guard lock(warmup->mutex);
@@ -1208,10 +1390,69 @@ bool PipelineCache::AwaitRecipes(const ProgramKey& key) {
 			    list, [&](uint32_t i) { return warmup->items[i].state == State::Building; });
 		});
 	}
+	const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+	                    std::chrono::steady_clock::now() - start)
+	                    .count();
+	if (ms >= 100) {
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "recipe modules on the render thread: {} ms, shader=0x{:016x}, {} variants, {} built here\n",
+		    ms, key.hash, list.size(), claimed.size()));
+	}
 	// Only this key's modules: other programs may have module pointers in use.
 	found->second.taken = true; // First: adopting may end the rebuild.
 	AdoptRecipeWarmup(&key);
 	return true;
+}
+
+PipelineCache::RecipeCompute PipelineCache::RequestRecipeCompute(uint64_t module_id) {
+	auto* warmup = m_recipe_warmup.get();
+	if (warmup == nullptr) return RecipeCompute::None;
+	const auto found = warmup->by_id.find(module_id);
+	if (found == warmup->by_id.end() || found->second >= warmup->compute_items) {
+		return RecipeCompute::None;
+	}
+	using ComputeState = RecipeWarmup::ComputeState;
+	{
+		std::lock_guard lock(warmup->mutex);
+		auto&           item = warmup->items[found->second];
+		if (item.module && item.module->id != module_id) return RecipeCompute::None;
+		switch (item.compute_state) {
+			case ComputeState::None:
+				// The run translated this module itself: its pipeline is the caller's to build.
+				if (item.state < RecipeWarmup::State::Done) item.compute_state = ComputeState::Taken;
+				return RecipeCompute::None;
+			case ComputeState::Taken: return RecipeCompute::None;
+			case ComputeState::Done: return RecipeCompute::Done;
+			case ComputeState::Building: return RecipeCompute::Pending;
+			case ComputeState::Queued: break;
+		}
+		if (std::exchange(item.compute_requested, true)) return RecipeCompute::Pending;
+		warmup->requested_compute.push_back(found->second);
+	}
+	warmup->changed.notify_all();
+	return RecipeCompute::Pending;
+}
+
+PipelineCache::Pipeline PipelineCache::TakeRecipeCompute(uint64_t module_id) {
+	auto* warmup = m_recipe_warmup.get();
+	if (warmup == nullptr) return {};
+	const auto found = warmup->by_id.find(module_id);
+	if (found == warmup->by_id.end() || found->second >= warmup->compute_items) return {};
+	using ComputeState = RecipeWarmup::ComputeState;
+	Pipeline pipeline;
+	{
+		std::unique_lock lock(warmup->mutex);
+		auto&            item = warmup->items[found->second];
+		if (item.module && item.module->id != module_id) return {};
+		warmup->changed.wait(lock, [&] { return item.compute_state != ComputeState::Building; });
+		item.compute_state = ComputeState::Taken;
+		pipeline           = std::exchange(item.compute, {});
+	}
+	if (pipeline.pipeline == nullptr) {
+		DestroyLayouts(pipeline);
+		return {};
+	}
+	return pipeline;
 }
 
 bool PipelineCache::WaitForRecipeWorkers(std::chrono::milliseconds timeout) const {
@@ -1227,6 +1468,9 @@ const char* PipelineCache::RecipeState(uint64_t module_id) const {
 	const auto found = warmup->by_id.find(module_id);
 	if (found == warmup->by_id.end()) return "no recipe";
 	std::lock_guard lock(warmup->mutex);
+	if (warmup->items[found->second].compute_state == RecipeWarmup::ComputeState::Queued) {
+		return "recipe pipeline queued";
+	}
 	switch (warmup->items[found->second].state) {
 		case RecipeWarmup::State::Queued: return "recipe queued";
 		case RecipeWarmup::State::Building: return "recipe building";
@@ -1262,14 +1506,14 @@ void PipelineCache::StopRecipeWarmup() {
 	}
 	warmup->changed.notify_all();
 	for (auto& worker: warmup->workers) worker.join();
-	// What was never adopted. A queued optimized build of an adopted graphics pipeline may still
+	// What was never adopted. A queued optimized build of an adopted pipeline may still
 	// use such a module, so modules go with the orphans, destroyed after the optimizer stops.
 	for (auto& item: warmup->items) {
 		if (item.built) m_recipe_orphans.push_back(item.built->module.module.module);
 		if (item.compute.pipeline != nullptr) {
 			m_graphics.device.destroyPipeline(item.compute.pipeline, nullptr);
-			DestroyLayouts(item.compute);
 		}
+		DestroyLayouts(item.compute);
 	}
 	for (auto& built: warmup->finished_graphics) {
 		if (built.pipeline.pipeline != nullptr) m_graphics.device.destroyPipeline(built.pipeline.pipeline, nullptr);

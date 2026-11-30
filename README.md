@@ -118,7 +118,9 @@ Known state:
     yet, as zero. `KYTY_SKIP_DMA_HEAP=0` makes dispatches that use either wait again.
     Tracked in [#62](https://github.com/wololo-wololo/VIcky-Blue/issues/62).
   - With `--shader-cache`, a store from another recompiler build is rebuilt in the background from
-    saved recipes while the title runs.
+    saved recipes while the title runs. With fast and async builds (the defaults), start-up no
+    longer compiles stored pipelines that the driver cache lacks. They are built in the
+    background, and a dispatch that cannot be skipped still waits for its own.
 - Objects no longer pop in and out in the intro and the cell. Deleting an unknown voice port used to
   succeed; the title treats that success as a reason to keep only a random half, quarter or eighth
   of its scene list each frame. Fixed for

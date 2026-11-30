@@ -1,6 +1,7 @@
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/debugCounters.h"
+#include "common/logging/log.h"
 #include "common/profiler.h"
 #include "gpu_blit_shaders/gpu_mesh_indirect_spv.h"
 #include "graphics/guest_gpu/gpu_defs.h"
@@ -20,6 +21,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <fmt/format.h>
 #include <span>
 #include <vector>
 
@@ -79,11 +81,32 @@ static void AddLayoutBindings(std::vector<vk::DescriptorSetLayoutBinding>& descr
 
 // Creates the pipeline. Fast: the optimized one if its driver cache holds it, else an unoptimized
 // one, from or into its own cache (Pipeline::unoptimized). Optimize: the optimized build of such a
-// pipeline, with the layouts it already has.
+// pipeline, with the layouts it already has. Cached: never compiles; null when the lookups in our
+// driver caches, which a driver may answer from a cache of its own, find nothing.
 template <typename Info, typename Create>
 static vk::Result CreatePipelineHandle(PipelineCache::Pipeline& pipeline, Info info,
                                        const DriverCaches& driver_caches, PipelineBuild build,
                                        Create create) {
+	if (build == PipelineBuild::Cached) {
+		info.flags |= vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired;
+		for (const bool fast: {false, true}) {
+			const auto cache = fast ? driver_caches.fast : driver_caches.optimized;
+			if (cache == nullptr) continue;
+			if (fast) info.flags |= vk::PipelineCreateFlagBits::eDisableOptimization;
+			const auto result = create(cache, info);
+			if (result == vk::Result::eSuccess) {
+				pipeline.unoptimized = fast;
+				return result;
+			}
+			pipeline.pipeline = nullptr;
+			if (result == vk::Result::ePipelineCompileRequired) continue;
+			EXIT_IF(result == vk::Result::eErrorDeviceLost);
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "Shader cache: a cached pipeline lookup failed ({})\n",
+			    vk::to_string(result)));
+		}
+		return vk::Result::ePipelineCompileRequired;
+	}
 	if (build != PipelineBuild::Fast) return create(driver_caches.optimized, info);
 	if (driver_caches.optimized != nullptr) {
 		auto lookup = info;
@@ -483,7 +506,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		    return graphics.device.createGraphicsPipelines(cache, 1, &info, nullptr,
 		                                                   &pipeline.pipeline);
 	    });
-	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess && build != PipelineBuild::Cached);
 
 	graphics.device.destroyShaderModule(tess_control_shader_module, nullptr);
 	graphics.device.destroyShaderModule(tess_eval_shader_module, nullptr);
@@ -530,17 +553,19 @@ bool CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	// The NVIDIA driver takes as long, and makes as much code, for a compute pipeline with the
 	// optimizations disabled: building it twice only doubles the work.
 	constexpr uint32_t NvidiaVendorId = 0x10de;
-	if (create_build == PipelineBuild::Fast &&
-	    graphics.GetPhysicalDeviceProperties().vendorID == NvidiaVendorId) {
-		create_build = PipelineBuild::Full;
+	auto caches = driver_caches;
+	if (graphics.GetPhysicalDeviceProperties().vendorID == NvidiaVendorId) {
+		if (create_build == PipelineBuild::Fast) create_build = PipelineBuild::Full;
+		caches.fast = nullptr;
 	}
 	const auto result = CreatePipelineHandle(
-	    pipeline, info, driver_caches, create_build,
+	    pipeline, info, caches, create_build,
 	    [&](vk::PipelineCache cache, const vk::ComputePipelineCreateInfo& create) {
 		    return graphics.device.createComputePipelines(cache, 1, &create, nullptr,
 		                                                  &pipeline.pipeline);
 	    });
 	if (result != vk::Result::eSuccess) {
+		if (build == PipelineBuild::Cached) return false;
 		if (build == PipelineBuild::Speculative) {
 			if (pipeline.pipeline != nullptr) {
 				graphics.device.destroyPipeline(pipeline.pipeline, nullptr);

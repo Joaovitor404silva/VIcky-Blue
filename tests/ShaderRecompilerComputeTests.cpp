@@ -793,6 +793,24 @@ struct PipelineCacheTestAccess {
     cache.m_driver_cache_path = path;
   }
 
+  // Loads the shader store with both async builds on. With a `path`, first loads the driver
+  // caches saved there (empty ones if there are none), which destroying the cache saves again.
+  static void WarmUp(PipelineCache &cache, const std::filesystem::path &store,
+                     const std::filesystem::path &path) {
+    EXIT_IF(cache.m_driver_caches.optimized != nullptr || cache.m_driver_caches.fast != nullptr);
+    cache.m_fast_build = cache.m_async_compute = cache.m_async_graphics = true;
+    if (!path.empty()) {
+      cache.m_driver_cache_path = path;
+      cache.m_driver_caches.optimized = cache.LoadDriverCache(path, cache.m_saved_optimized_size);
+      cache.m_fast_driver_cache_path = std::filesystem::path(path).replace_extension(".fast.bin");
+      cache.m_driver_caches.fast =
+          cache.LoadDriverCache(cache.m_fast_driver_cache_path, cache.m_saved_fast_size);
+    }
+    cache.WarmUp(store);
+  }
+
+  static void AdoptRecipeWarmup(PipelineCache &cache) { cache.AdoptRecipeWarmup(nullptr); }
+
   // A due checkpoint has the store thread write the driver cache.
   static void CheckpointDriverCache(PipelineCache &cache, bool due) {
     if (due) cache.m_next_driver_cache_save = {};
@@ -800,6 +818,12 @@ struct PipelineCacheTestAccess {
   }
 
   static const auto &TessLayouts(const PipelineCache &cache) { return cache.m_tess_layouts; }
+
+  // Whether a start leaves graphics and compute pipelines that need a compile to the workers.
+  static std::array<bool, 2> DefersBuilds(const PipelineCache &cache) {
+    return {cache.m_fast_build && cache.m_async_graphics,
+            cache.m_fast_build && cache.m_async_compute};
+  }
 
   static std::array<size_t, 2> Pipelines(const PipelineCache &cache) {
     return {cache.m_graphics_pipelines.size(), cache.m_compute_pipelines.size()};
@@ -52366,8 +52390,42 @@ void CheckShaderStore(VulkanHarness &vulkan) {
   auto warm = cold;
   warm.prewarmed = cold.pipelines;
   warm.compiled = {};
+  // Without driver caches, a start leaves the kinds with async builds to the workers.
+  {
+    RenderContext context(vulkan.RuntimeContext());
+    const auto deferred = PipelineCacheTestAccess::DefersBuilds(context.GetPipelineCache());
+    for (size_t i = 0; i < deferred.size(); i++)
+      if (deferred[i]) warm.prewarmed[i] = 0;
+  }
   Require(name, "warm restart", run() == warm && std::filesystem::file_size(store) == size,
           "a restart compiled a module, created a pipeline late or rewrote the store");
+  // With async builds, a start creates only what needs no compile. Without driver caches that is
+  // nothing. With empty ones the driver may still have a pipeline in a cache of its own. The
+  // workers build the rest, and nothing is stored again.
+  {
+    using Counts = std::array<size_t, 2>;
+    const auto driver_cache = store.parent_path() / "TEST00001.bin";
+    const auto start = [&](const std::filesystem::path &path) {
+      RenderContext context(vulkan.RuntimeContext());
+      auto &cache = context.GetPipelineCache();
+      PipelineCacheTestAccess::WarmUp(cache, store, path);
+      const Counts loaded = PipelineCacheTestAccess::Pipelines(cache);
+      Require(name, "deferred builds", PipelineCacheTestAccess::WaitForRecipeWorkers(cache),
+              "the background builds did not finish");
+      PipelineCacheTestAccess::AdoptRecipeWarmup(cache);
+      Require(name, "deferred pipelines",
+              PipelineCacheTestAccess::Pipelines(cache) == cold.pipelines,
+              "a pipeline the start did not create was never built");
+      return loaded;
+    };
+    Require(name, "no driver caches", start({}) == Counts{},
+            "a start compiled a pipeline");
+    (void)start(driver_cache);
+    Require(name, "filled driver caches", start(driver_cache) == cold.pipelines,
+            "a start did not create the pipelines the driver caches had");
+    Require(name, "store after deferred builds", std::filesystem::file_size(store) == size,
+            "the store changed although it had everything");
+  }
   std::filesystem::resize_file(store, size + 3);
   Require(name, "torn tail", run() == warm && std::filesystem::file_size(store) == size,
           "a torn last record was kept");
