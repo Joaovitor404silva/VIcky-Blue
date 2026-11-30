@@ -28,6 +28,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -944,9 +945,10 @@ void CommandProcessor::WaitFlipDone(const uint64_t* label) {
 	// Keep running queued GPU-thread commands while this packet waits for the flip. Other threads
 	// send guest memory unmaps here synchronously; blocking for the whole flip held each of them
 	// for up to a frame and slowed the title's streaming loads to a crawl. ProcessPm4 already runs
-	// these commands between packets.
+	// these commands between packets. Debug aid: KYTY_FLIP_WAIT_BLOCKING=1 restores the old wait.
+	static const bool run_commands = std::getenv("KYTY_FLIP_WAIT_BLOCKING") == nullptr;
 	auto&             video_out    = m_renderer.GetVideoOut();
-	if (g_gpu_state == nullptr) {
+	if (!run_commands || g_gpu_state == nullptr) {
 		video_out.WaitFlipDone(label);
 		return;
 	}
