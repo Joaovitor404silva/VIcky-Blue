@@ -71,6 +71,7 @@ def parse(path):
     problems = OrderedDict()
 
     gaps = []
+    slow = {"pipeline": [], "translation": []}
 
     def get(sig, title, labels, summary):
         if sig not in problems:
@@ -173,6 +174,36 @@ def parse(path):
                 gaps.append(tuple(int(g) for g in m.groups()))
                 continue
 
+            # The log has most builds of 100 ms or more, but not start-up, recipe rebuild,
+            # optimized or lookahead ones. Only those of a second or more count here.
+            m = re.search(r"slow ((?:graphics|compute|async compute) pipeline): (\d+) ms"
+                          r"( \(unoptimized\))? stages:((?: 0x[0-9a-f]{16})+)\s*$", line)
+            if m:
+                if int(m.group(2)) >= 1000:
+                    get("slow-pipeline",
+                        "renderer: slow pipeline builds",
+                        ["investigation"],
+                        "Each of these pipelines took a second or more to build. The examples are "
+                        "the longest. Compute pipelines were built on the render thread and async "
+                        "compute ones on a worker, which a dispatch may still have waited for. "
+                        "Graphics ones can be either, so compare them with the frame gaps.").add()
+                    slow["pipeline"].append((int(m.group(2)), m.group(1) + (m.group(3) or ""),
+                                             m.group(4).strip()))
+                continue
+
+            m = re.search(r"slow translation: (\d+) ms, shader=(0x[0-9a-f]{16}) stage=\w+ "
+                          r"reason=(new (?:program|callees|variant)(?: \(lookahead\))?)\s*$", line)
+            if m:
+                if int(m.group(1)) >= 1000:
+                    get("slow-translation",
+                        "shader: slow translations",
+                        ["investigation"],
+                        "Translating each of these shaders, and extracting its resource plan for "
+                        "a new program or new callees, took a second or more. The examples are "
+                        "the longest.").add()
+                    slow["translation"].append((int(m.group(1)), m.group(3), m.group(2)))
+                continue
+
             m = re.match(r"\s*Equeue wait timedout: (.+)", line)
             if m:
                 name = m.group(1).strip()
@@ -184,6 +215,15 @@ def parse(path):
     if gaps:
         problems["frame-gap"].examples = [
             "%d ms, %d shaders, %d pipelines finished" % g for g in sorted(set(gaps), reverse=True)[:6]]
+    for kind, builds in slow.items():
+        if not builds:
+            continue
+        problem = problems["slow-" + kind]
+        # The same stages can belong to different pipeline states or variants.
+        repeated = sum(n > 1 for n in Counter(b[2] for b in builds).values())
+        problem.examples = ["total %d ms, shaders or stage sets with more than one slow build: %d"
+                            % (sum(b[0] for b in builds), repeated)]
+        problem.examples += ["%d ms, %s, %s" % b for b in sorted(set(builds), reverse=True)[:5]]
     for reason, found in details.items():
         p = problems.get("compute-skip:" + reason.replace(" ", "-"))
         if p and found:
