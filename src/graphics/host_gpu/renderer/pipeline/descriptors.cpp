@@ -1164,7 +1164,12 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			                               static_cast<uint32_t>(m_descriptor_writes.size()),
 			                               m_descriptor_writes.data());
 		} else {
-			const auto set = m_context.GetDescriptorHeap().Commit(pipeline.descriptor_set_layout);
+			uint32_t descriptor_count = 0;
+			for (const auto& write: m_descriptor_writes) {
+				descriptor_count += write.descriptorCount;
+			}
+			const auto set = m_context.GetDescriptorHeap().Commit(pipeline.descriptor_set_layout,
+			                                                      descriptor_count);
 			for (auto& write: m_descriptor_writes) {
 				write.dstSet = set;
 			}

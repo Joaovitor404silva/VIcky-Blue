@@ -5,6 +5,8 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 
+#include <algorithm>
+
 namespace Libs::Graphics {
 namespace {
 
@@ -31,22 +33,25 @@ DescriptorHeap::~DescriptorHeap() {
 	}
 }
 
-vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout layout) {
+vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout layout,
+                                         uint32_t descriptor_count) {
 	KYTY_PROFILER_FUNCTION();
 	auto& batch = m_sets[layout];
 	if (batch.size != 0) {
 		return batch.sets[--batch.size];
 	}
 
+	const auto batch_size = std::clamp(MaxBatchDescriptors / std::max(descriptor_count, 1u), 1u,
+	                                   DescriptorSetBatch);
 	std::array<vk::DescriptorSetLayout, DescriptorSetBatch> layouts;
 	layouts.fill(layout);
 	vk::DescriptorSetAllocateInfo allocate {};
 	allocate.descriptorPool     = m_current_pool;
-	allocate.descriptorSetCount = DescriptorSetBatch;
+	allocate.descriptorSetCount = batch_size;
 	allocate.pSetLayouts        = layouts.data();
 	const auto result = m_graphics.device.allocateDescriptorSets(&allocate, batch.sets.data());
 	if (result == vk::Result::eSuccess) {
-		batch.size = DescriptorSetBatch;
+		batch.size = batch_size;
 		return batch.sets[--batch.size];
 	}
 	EXIT_IF(result != vk::Result::eErrorOutOfPoolMemory &&
@@ -55,7 +60,7 @@ vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout layout) {
 	// A failed multi-set allocation can leave a pool unable to allocate even one set until it is
 	// reset, so the rest of this pool and a fresh one are filled one set per call.
 	const auto fill = [&](Batch& target) {
-		while (target.size < DescriptorSetBatch &&
+		while (target.size < batch_size &&
 		       m_graphics.device.allocateDescriptorSets(&allocate, &target.sets[target.size]) ==
 		           vk::Result::eSuccess) {
 			target.size++;

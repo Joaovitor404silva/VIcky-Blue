@@ -19,11 +19,16 @@ public:
 	~DescriptorHeap();
 	KYTY_CLASS_NO_COPY(DescriptorHeap);
 
-	[[nodiscard]] vk::DescriptorSet Commit(vk::DescriptorSetLayout layout);
+	// descriptor_count: all descriptors of the layout.
+	[[nodiscard]] vk::DescriptorSet Commit(vk::DescriptorSetLayout layout,
+	                                       uint32_t descriptor_count);
 	[[nodiscard]] size_t PoolCount() const noexcept { return m_pending_pools.size() + 1u; }
 
 private:
 	static constexpr uint32_t DescriptorSetBatch = 32;
+	// A set of a large layout can take megabytes (2 MiB for 131,080 storage buffers on the tested
+	// driver), and sets are only freed with their pool, so few of them are allocated ahead.
+	static constexpr uint32_t MaxBatchDescriptors = 4096;
 
 	struct Batch {
 		std::array<vk::DescriptorSet, DescriptorSetBatch> sets {};

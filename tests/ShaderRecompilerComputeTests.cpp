@@ -2688,7 +2688,8 @@ public:
       scheduler.Begin(registers, user_config, shaders);
 
       const auto commit = [&] {
-        const auto set = context.GetDescriptorHeap().Commit(layout);
+        const auto set = context.GetDescriptorHeap().Commit(
+            layout, static_cast<uint32_t>(bindings.size()) * 16u);
         Require("DescriptorHeapLargeSet", "allocation", set != nullptr,
                 "ordinary descriptor heap could not allocate an oversized sampler set");
         scheduler.Current().Handle().bindDescriptorSets(
