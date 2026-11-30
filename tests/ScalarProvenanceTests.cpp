@@ -6,6 +6,7 @@
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "SrtWalkerTestMemory.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <iostream>
 #include <stdexcept>
@@ -762,8 +763,12 @@ void TestReusedRuntimeValidator() {
     return static_cast<size_t>(state % count);
   };
   size_t accepted = 0, rejected = 0;
-  for (uint32_t graph = 0; graph < 400; graph++) {
+  for (uint32_t graph = 0; graph < 1600; graph++) {
     Fixture fixture;
+    // Later graphs also get phis, SRT reads and floats. The reference does not know them, and it
+    // keeps no results within a run, which matters for cycles through SRT values. There, reused
+    // validators must agree with new ones, which never classify.
+    const bool mixed = graph >= 400;
     const auto lane = fixture.Emit(ValueOpcode::LaneId);
     const std::array<Value, 4> masks{
         fixture.Emit(ValueOpcode::IEqual32, {lane, Value(0u)}),
@@ -775,10 +780,33 @@ void TestReusedRuntimeValidator() {
         fixture.Emit(ValueOpcode::GetUserData,
                      {Value(static_cast<ScalarReg>(2))})};
     std::vector<Value> selects;
+    std::vector<Value> phis;
+    const auto resource = fixture.Emit(ValueOpcode::GetSrtResource);
     for (uint32_t index = 0; index < 14; index++) {
       const auto left = values[random(values.size())];
       const auto right = values[random(values.size())];
       const auto mask = masks[random(masks.size())];
+      if (mixed && random(3) == 0) {
+        const auto kind = random(6);
+        if (kind < 3) {
+          auto &phi = fixture.BlockAt().AppendNewInst(ValueOpcode::Phi);
+          phi.SetFlags(Type::U32);
+          phi.AddPhiOperand(&fixture.BlockAt(), left);
+          phi.AddPhiOperand(&fixture.BlockAt(), kind == 0 ? right : left);
+          phis.push_back(Value(&phi));
+          values.push_back(phis.back());
+        } else if (kind < 5) {
+          const auto slot =
+              static_cast<uint32_t>(fixture.program.srt_reads.size());
+          fixture.program.srt_reads.push_back({left, slot});
+          values.push_back(
+              fixture.Emit(ValueOpcode::ReadConst, {resource, Value(slot)}));
+        } else {
+          values.push_back(fixture.Emit(ValueOpcode::BitCastU32F32,
+                                        {Value::F32(1.f)}));
+        }
+        continue;
+      }
       switch (random(4)) {
       case 0:
         values.push_back(fixture.Emit(ValueOpcode::IAdd32, {left, right}));
@@ -800,23 +828,357 @@ void TestReusedRuntimeValidator() {
       const auto arg = 1 + random(2);
       select->SetArg(arg, values[random(values.size())]);
     }
+    if (graph % 2u != 0) {
+      for (const auto phi : phis) {
+        phi.Instruction()->SetArg(1, values[random(values.size())]);
+      }
+      // Cycles can also run through an SRT value.
+      if (!fixture.program.srt_reads.empty() && random(2) == 0) {
+        fixture.program.srt_reads[random(fixture.program.srt_reads.size())]
+            .value = values[random(values.size())];
+      }
+    }
     for (const auto type : {RuntimeValueType::Any, RuntimeValueType::Integer}) {
       RuntimeValueValidator reused(fixture.program, type);
       for (uint32_t query = 0; query < 40; query++) {
         const auto value = values[random(values.size())];
         const bool expected =
-            ReferenceValidator(type == RuntimeValueType::Integer)
-                .Validate(value);
+            mixed ? ValidateRuntimeValue(fixture.program, value, type)
+                  : ReferenceValidator(type == RuntimeValueType::Integer)
+                        .Validate(value);
         (expected ? accepted : rejected)++;
-        Check(ValidateRuntimeValue(fixture.program, value, type) == expected,
+        Check(mixed || ValidateRuntimeValue(fixture.program, value, type) == expected,
               "a new validator disagrees with the reference");
         Check(reused.Validate(value) == expected,
-              "a reused validator disagrees with the reference");
+              "a reused validator disagrees with the reference or a new one");
       }
     }
   }
   Check(accepted > 1000 && rejected > 1000,
         "the random graphs do not cover both results");
+}
+
+// Dependencies in a loop are classified together, so the order of the queries must not matter:
+// a float one value reaches rejects only the values that lead to it.
+void TestClassifiedLoopDependencies() {
+  for (const bool reversed : {false, true}) {
+    Fixture fixture;
+    const auto lane = fixture.Emit(ValueOpcode::LaneId);
+    const auto loop = [&](Value entry) {
+      auto &phi = fixture.BlockAt().AppendNewInst(ValueOpcode::Phi);
+      phi.SetFlags(Type::U32);
+      phi.AddPhiOperand(&fixture.BlockAt(), entry);
+      std::vector<Value> body{Value(&phi)};
+      for (uint32_t index = 0; index < 200; index++) {
+        body.push_back(
+            fixture.Emit(ValueOpcode::IAdd32, {body.back(), Value(index)}));
+      }
+      phi.AddPhiOperand(&fixture.BlockAt(), body.back());
+      return body;
+    };
+    const auto clean = loop(lane);
+    const auto floating = loop(
+        fixture.Emit(ValueOpcode::BitCastU32F32, {Value::F32(1.f)}));
+    const auto after =
+        fixture.Emit(ValueOpcode::IAdd32, {clean.back(), floating.back()});
+    struct Query {
+      Value value;
+      bool accepted;
+    };
+    std::vector<Query> queries;
+    const auto add = [&](Value mask_source, bool accepted) {
+      const auto mask =
+          fixture.Emit(ValueOpcode::IEqual32, {mask_source, Value(0u)});
+      queries.push_back(
+          {fixture.Emit(ValueOpcode::ReadFirstLane, {Value(1u), mask}), accepted});
+    };
+    for (size_t index = 0; index < clean.size(); index += 20) {
+      add(clean[index], true);
+      add(floating[index], false);
+    }
+    add(after, false);
+    if (reversed) std::ranges::reverse(queries);
+    RuntimeValueValidator reused(fixture.program, RuntimeValueType::Integer);
+    for (uint32_t round = 0; round < 2; round++) {
+      for (const auto &query : queries) {
+        Check(reused.Validate(query.value) == query.accepted &&
+                  ValidateRuntimeValue(fixture.program, query.value,
+                                       RuntimeValueType::Integer) ==
+                      query.accepted,
+              "a loop's dependencies were classified wrongly");
+      }
+    }
+  }
+
+  {
+    // A float rejects the mask before its SRT value is needed. Validating that value would
+    // overflow a stack of the usual size. Nor may its state reach its sibling.
+    Fixture fixture;
+    auto deep = fixture.Emit(ValueOpcode::GetUserData,
+                             {Value(static_cast<ScalarReg>(2))});
+    for (uint32_t index = 0; index < 200000; index++) {
+      deep = fixture.Emit(ValueOpcode::IAdd32, {deep, Value(1u)});
+    }
+    fixture.program.srt_reads = {{deep, 0}};
+    const auto read = fixture.Emit(
+        ValueOpcode::ReadConst,
+        {fixture.Emit(ValueOpcode::GetSrtResource), Value(0u)});
+    const auto bad =
+        fixture.Emit(ValueOpcode::BitCastU32F32, {Value::F32(1.f)});
+    const auto lane = fixture.Emit(ValueOpcode::LaneId);
+    const auto query = [&](Value left, Value right) {
+      return fixture.Emit(
+          ValueOpcode::ReadFirstLane,
+          {Value(1u), fixture.Emit(ValueOpcode::IEqual32, {left, right})});
+    };
+    const auto rejected = query(bad, read);
+    const auto sibling = query(lane, Value(0u));
+    RuntimeValueValidator reused(fixture.program, RuntimeValueType::Integer);
+    Check(reused.Validate(Value(7u)) && !reused.Validate(rejected) &&
+              reused.Validate(sibling) && !reused.Validate(rejected),
+          "classifying a mask needed its SRT value or changed its sibling");
+  }
+
+  {
+    // Two reads of one slot whose value's mask leads back to the first of them: the proof of the
+    // mask made under the first read is used again under the second.
+    Fixture fixture;
+    const auto resource = fixture.Emit(ValueOpcode::GetSrtResource);
+    const auto first = fixture.Emit(ValueOpcode::ReadConst, {resource, Value(0u)});
+    const auto second = fixture.Emit(ValueOpcode::ReadConst, {resource, Value(0u)});
+    const auto mask = fixture.Emit(ValueOpcode::IEqual32, {first, Value(0u)});
+    fixture.program.srt_reads = {
+        {fixture.Emit(ValueOpcode::ReadFirstLane, {Value(1u), mask}), 0}};
+    const auto both = fixture.Emit(ValueOpcode::IAdd32, {first, second});
+    RuntimeValueValidator reused(fixture.program, RuntimeValueType::Integer);
+    Check(reused.Validate(Value(7u)) && reused.Validate(both) &&
+              reused.Validate(both) &&
+              ValidateRuntimeValue(fixture.program, both, RuntimeValueType::Integer),
+          "reads of one cyclic SRT value changed their result");
+  }
+
+  {
+    // The same kind of reuse, where a fresh walk of the dependency would reject.
+    Fixture fixture;
+    const auto active = fixture.Emit(
+        ValueOpcode::IEqual32, {fixture.Emit(ValueOpcode::LaneId), Value(0u)});
+    const auto read = fixture.Emit(
+        ValueOpcode::ReadConst,
+        {fixture.Emit(ValueOpcode::GetSrtResource), Value(0u)});
+    const auto next = fixture.Emit(ValueOpcode::IAdd32, {read, Value(0u)});
+    const auto selected =
+        fixture.Emit(ValueOpcode::SelectU32, {active, Value(1u), next});
+    const auto first =
+        fixture.Emit(ValueOpcode::ReadFirstLane, {selected, active});
+    fixture.program.srt_reads = {{first, 0}};
+    const auto both = fixture.Emit(ValueOpcode::IAdd32, {read, first});
+    Check(ValidateRuntimeValue(fixture.program, both, RuntimeValueType::Integer),
+          "a cyclic SRT value was rejected");
+    RuntimeValueValidator reused(fixture.program, RuntimeValueType::Integer);
+    for (uint32_t round = 0; round < 8; round++) {
+      Check(reused.Validate(both),
+            "a cyclic SRT value's result changed between runs");
+    }
+  }
+
+  // A loop that reads an SRT value whose result is settled by an earlier run, or only by a later
+  // one. Enough queries follow for its values to be classified again.
+  for (const bool valid : {true, false}) {
+    for (const bool settled_first : {true, false}) {
+      Fixture fixture;
+      const auto lane = fixture.Emit(ValueOpcode::LaneId);
+      const auto source =
+          valid ? fixture.Emit(ValueOpcode::GetUserData,
+                               {Value(static_cast<ScalarReg>(2))})
+                : lane;
+      fixture.program.user_data_count = 1;
+      fixture.program.srt_reads = {{source, 0}};
+      const auto read = fixture.Emit(
+          ValueOpcode::ReadConst,
+          {fixture.Emit(ValueOpcode::GetSrtResource), Value(0u)});
+      auto &phi = fixture.BlockAt().AppendNewInst(ValueOpcode::Phi);
+      phi.SetFlags(Type::U32);
+      phi.AddPhiOperand(&fixture.BlockAt(), lane);
+      std::vector<Value> body{Value(&phi)};
+      for (uint32_t index = 0; index < 20; index++) {
+        body.push_back(fixture.Emit(
+            ValueOpcode::IAdd32,
+            {body.back(), index == 10 ? read : Value(index)}));
+      }
+      phi.AddPhiOperand(&fixture.BlockAt(), body.back());
+      RuntimeValueValidator reused(fixture.program, RuntimeValueType::Integer);
+      Check(reused.Validate(settled_first ? source : Value(7u)) ==
+                (valid || !settled_first),
+            "the SRT value's own result is wrong");
+      std::vector<Value> queries;
+      for (const auto value : body) {
+        queries.push_back(fixture.Emit(
+            ValueOpcode::ReadFirstLane,
+            {Value(1u),
+             fixture.Emit(ValueOpcode::IEqual32, {value, Value(0u)})}));
+      }
+      for (uint32_t round = 0; round < 8; round++) {
+        for (const auto query : queries) {
+          Check(reused.Validate(query) == valid &&
+                    ValidateRuntimeValue(fixture.program, query,
+                                         RuntimeValueType::Integer) == valid,
+                "a loop did not follow the result of its SRT value");
+        }
+      }
+    }
+  }
+
+  // A float rejects the mask before its alias, which has no operand, is needed. The alias is the
+  // other operand, the SRT value or the slot of a read.
+  for (uint32_t place = 0; place < 3; place++) {
+    Fixture fixture;
+    const auto alias = fixture.Emit(ValueOpcode::Identity, {Value(0u)});
+    const auto bad =
+        fixture.Emit(ValueOpcode::BitCastU32F32, {Value::F32(1.f)});
+    auto other = alias;
+    if (place != 0) {
+      fixture.program.srt_reads = {{place == 1 ? alias : Value(1u), 0}};
+      other = fixture.Emit(ValueOpcode::ReadConst,
+                           {fixture.Emit(ValueOpcode::GetSrtResource),
+                            place == 2 ? alias : Value(0u)});
+    }
+    const auto query = fixture.Emit(
+        ValueOpcode::ReadFirstLane,
+        {Value(1u), fixture.Emit(ValueOpcode::IEqual32, {bad, other})});
+    alias.Instruction()->DropArgs();
+    RuntimeValueValidator reused(fixture.program, RuntimeValueType::Integer);
+    Check(reused.Validate(Value(7u)) && !reused.Validate(query) &&
+              !reused.Validate(query),
+          "classifying a mask needed an alias without an operand");
+  }
+
+  // The same for a null instruction, directly and behind as many aliases as are followed.
+  for (const uint32_t aliases : {0u, 1u, 16u}) {
+    Fixture fixture;
+    const auto bad =
+        fixture.Emit(ValueOpcode::BitCastU32F32, {Value::F32(1.f)});
+    auto other = Value(0u);
+    Inst *last = nullptr;
+    for (uint32_t index = 0; index < aliases; index++) {
+      other = fixture.Emit(ValueOpcode::Identity, {other});
+      if (index == 0) last = other.Instruction();
+    }
+    const auto mask = fixture.Emit(ValueOpcode::IEqual32, {bad, other});
+    const auto query =
+        fixture.Emit(ValueOpcode::ReadFirstLane, {Value(1u), mask});
+    const Value null(static_cast<Inst *>(nullptr));
+    if (last != nullptr) {
+      last->SetArg(0, null);
+    } else {
+      mask.Instruction()->SetArg(1, null);
+    }
+    RuntimeValueValidator reused(fixture.program, RuntimeValueType::Integer);
+    Check(reused.Validate(Value(7u)) && !reused.Validate(query) &&
+              !reused.Validate(query),
+          "classifying a mask needed a null instruction");
+  }
+
+  {
+    // Once a value is known to be rejected, its user's other operand is skipped. That operand can
+    // still be classified by a later query.
+    Fixture fixture;
+    const auto bad =
+        fixture.Emit(ValueOpcode::BitCastU32F32, {Value::F32(1.f)});
+    const auto lane = fixture.Emit(ValueOpcode::LaneId);
+    const auto skipped = fixture.Emit(ValueOpcode::IAdd32, {lane, Value(1u)});
+    const auto query = [&](Value left, Value right) {
+      return fixture.Emit(
+          ValueOpcode::ReadFirstLane,
+          {Value(1u), fixture.Emit(ValueOpcode::IEqual32, {left, right})});
+    };
+    const auto first = query(bad, Value(0u));
+    const auto both = query(bad, skipped);
+    const auto alone = query(skipped, Value(0u));
+    RuntimeValueValidator reused(fixture.program, RuntimeValueType::Integer);
+    Check(reused.Validate(Value(7u)) && !reused.Validate(first) &&
+              !reused.Validate(both) && reused.Validate(alone) &&
+              !reused.Validate(both),
+          "a skipped operand was classified wrongly");
+  }
+
+  // Chains of aliases around the length that classification follows, as an operand and as an SRT
+  // value. Longer ones are left to the visits, with the same results.
+  for (const uint32_t aliases : {0u, 1u, 15u, 16u, 17u, 100u}) {
+    for (const bool valid : {true, false}) {
+      for (const bool in_srt : {false, true}) {
+        Fixture fixture;
+        auto value =
+            valid ? fixture.Emit(ValueOpcode::GetUserData,
+                                 {Value(static_cast<ScalarReg>(2))})
+                  : fixture.Emit(ValueOpcode::BitCastU32F32, {Value::F32(1.f)});
+        for (uint32_t index = 0; index < aliases; index++) {
+          value = fixture.Emit(ValueOpcode::Identity, {value});
+        }
+        if (in_srt) {
+          fixture.program.srt_reads = {{value, 0}};
+          value = fixture.Emit(
+              ValueOpcode::ReadConst,
+              {fixture.Emit(ValueOpcode::GetSrtResource), Value(0u)});
+        }
+        const auto query = fixture.Emit(
+            ValueOpcode::ReadFirstLane,
+            {Value(1u),
+             fixture.Emit(ValueOpcode::IEqual32, {value, Value(0u)})});
+        RuntimeValueValidator reused(fixture.program, RuntimeValueType::Integer);
+        Check(reused.Validate(Value(7u)), "an immediate was rejected");
+        for (uint32_t round = 0; round < 8; round++) {
+          Check(reused.Validate(query) == valid &&
+                    ValidateRuntimeValue(fixture.program, query,
+                                         RuntimeValueType::Integer) == valid,
+                "a chain of aliases changed its value's result");
+        }
+      }
+    }
+  }
+
+  {
+    // Both immutable modes reject SRT reads, but only one rejects address reads.
+    Fixture fixture;
+    fixture.program.srt_reads = {{Value(1u), 0}};
+    const auto read = fixture.Emit(
+        ValueOpcode::ReadConst,
+        {fixture.Emit(ValueOpcode::GetSrtResource), Value(0u)});
+    const auto load =
+        RawRead(fixture, Address(fixture, Value(0x1000u), Value(0u)), Value(0u),
+                fixture.AddMemory(ResourceKind::ScalarAddress));
+    const auto query = [&](Value value) {
+      return fixture.Emit(
+          ValueOpcode::ReadFirstLane,
+          {Value(1u), fixture.Emit(ValueOpcode::IEqual32, {value, Value(0u)})});
+    };
+    const auto on_read = query(read), on_load = query(load);
+    for (const auto type :
+         {RuntimeValueType::Any, RuntimeValueType::Integer,
+          RuntimeValueType::ImmutableInteger,
+          RuntimeValueType::StorageImmutableInteger}) {
+      const bool mutable_type =
+          type == RuntimeValueType::Any || type == RuntimeValueType::Integer;
+      RuntimeValueValidator reused(fixture.program, type);
+      for (uint32_t round = 0; round < 3; round++) {
+        Check(reused.Validate(on_read) == mutable_type &&
+                  reused.Validate(on_load) ==
+                      (type != RuntimeValueType::ImmutableInteger),
+              "a reused validator ignored its type's rules for reads");
+      }
+    }
+  }
+
+  // An SRT read without a value has nothing to accept.
+  Fixture fixture;
+  fixture.program.srt_reads = {{Value{}, 0}};
+  const auto read = fixture.Emit(
+      ValueOpcode::ReadConst,
+      {fixture.Emit(ValueOpcode::GetSrtResource), Value(0u)});
+  const auto mask = fixture.Emit(ValueOpcode::IEqual32, {read, Value(0u)});
+  const auto first = fixture.Emit(ValueOpcode::ReadFirstLane, {Value(1u), mask});
+  RuntimeValueValidator reused(fixture.program, RuntimeValueType::Integer);
+  Check(!reused.Validate(first) && !reused.Validate(first),
+        "an SRT read without a value was accepted");
 }
 
 void TestConstantBufferBounds() {
@@ -1189,6 +1551,7 @@ int main() {
     TestSharedMaskedRuntimeValues();
     TestReusedCyclicRuntimeValues();
     TestReusedRuntimeValidator();
+    TestClassifiedLoopDependencies();
     TestConstantBufferBounds();
     TestReadLaneElimination();
     TestCompleteWaveReduction();
