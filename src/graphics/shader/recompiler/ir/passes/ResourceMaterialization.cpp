@@ -1664,32 +1664,45 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 	plan.srt_plan_complete          = program.srt_plan_complete;
 	plan.resource_tracking_complete = program.resource_tracking_complete;
 
+	RuntimeValueValidator any_values(program, RuntimeValueType::Any);
+	RuntimeValueValidator integer_values(program, RuntimeValueType::Integer);
+	RuntimeValueValidator immutable_values(program, RuntimeValueType::ImmutableInteger);
 	std::unordered_map<const Inst*, Inst*> cloned;
+	std::unordered_map<const Inst*, Value> forwarded; // Values cloned as another value.
 	std::function<Value(Value)>            Clone = [&](Value value) -> Value {
 		value              = value.Resolve();
 		const auto* source = value.TryInstruction();
 		if (source == nullptr) {
 			return value;
 		}
+		// Before the checks below, which can walk the value's whole expression.
+		if (const auto found = cloned.find(source); found != cloned.end()) {
+			return Value(found->second);
+		}
+		if (const auto found = forwarded.find(source); found != forwarded.end()) {
+			return found->second;
+		}
+		const auto forward = [&](Value target) {
+			const auto result = Clone(target);
+			forwarded.emplace(source, result);
+			return result;
+		};
 		if (source->GetOpcode() == ValueOpcode::ReadConst) {
 			const auto slot = source->Arg(1).Resolve();
 			EXIT_IF(!slot.IsImmediate() || slot.GetType() != Type::U32 ||
 			        slot.U32() >= program.srt_reads.size());
-			return Clone(program.srt_reads[slot.U32()].value);
+			return forward(program.srt_reads[slot.U32()].value);
 		}
 		if (source->GetOpcode() == ValueOpcode::ReadFirstLane &&
-		    ValidateRuntimeValue(program, source->Arg(0))) {
+		    any_values.Validate(source->Arg(0))) {
 			// Uniform values need no new EXEC context; preserve their shared evaluation memo.
-			return Clone(source->Arg(0));
+			return forward(source->Arg(0));
 		}
 		if (source->GetOpcode() == ValueOpcode::Phi) {
 			const auto invariant = ResolveInvariantPhi(program, value);
 			if (!invariant.IsEmpty() && invariant != value) {
-				return Clone(invariant);
+				return forward(invariant);
 			}
-		}
-		if (const auto found = cloned.find(source); found != cloned.end()) {
-			return Value(found->second);
 		}
 		if (source->GetOpcode() == ValueOpcode::LoadBufferU32) plan.capture_specialization_reads = true;
 		auto& target =
@@ -1766,7 +1779,7 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 		const auto* inst = value.TryInstruction();
 		if (inst == nullptr) {
 			uniform_control |= value.GetType() == Type::U1;
-			return ValidateRuntimeValue(program, value, RuntimeValueType::Integer) ? value : Value {};
+			return integer_values.Validate(value) ? value : Value {};
 		}
 		const auto [found, inserted] = predicates.try_emplace(inst);
 		auto& entry = found->second;
@@ -1782,10 +1795,9 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 			entry.complete = true;
 			return result = projected;
 		};
-		if (ValidateRuntimeValue(program, value, RuntimeValueType::Integer)) {
+		if (integer_values.Validate(value)) {
 			uniform_control = true;
-			capture_control_reads |=
-			    !ValidateRuntimeValue(program, value, RuntimeValueType::ImmutableInteger);
+			capture_control_reads |= !immutable_values.Validate(value);
 			return finish(Clone(value));
 		}
 		const auto op = inst->GetOpcode();

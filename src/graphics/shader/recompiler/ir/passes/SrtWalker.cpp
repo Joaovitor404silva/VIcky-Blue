@@ -11,6 +11,7 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
@@ -176,7 +177,13 @@ public:
 	                          bool wave_uniform = false)
 	    : m_program(program), m_type(type), m_wave_uniform(wave_uniform) {}
 
-	bool Run(Value value) { return Validate(value); }
+	// Later runs reuse results that depend on neither the path to the value nor an EXEC mask, so
+	// the program must not change between runs.
+	bool Run(Value value) {
+		m_validated_dependencies.clear();
+		m_validated_uniform.clear();
+		return Validate(value);
+	}
 
 private:
 	bool ValidateArguments(const Inst& inst, bool require_uniform) {
@@ -209,13 +216,27 @@ private:
 		if (require_uniform && !m_active_mask.IsEmpty() && value == m_active_mask) return true;
 		auto& validated = require_uniform ? m_validated_uniform : m_validated_dependencies;
 		const bool cacheable = !require_uniform || m_active_mask.IsEmpty();
-		if (cacheable && validated.contains(inst)) return true;
+		auto& settled = require_uniform ? m_settled_uniform : m_settled_dependencies;
+		if (cacheable) {
+			if (const auto found = settled.find(inst); found != settled.end()) return found->second;
+			if (validated.contains(inst)) {
+				// This run's proof may rest on a value that is still being visited.
+				++m_path_results;
+				return true;
+			}
+		}
 		if (!m_visiting.insert(inst).second) {
+			++m_path_results;
 			return !require_uniform;
 		}
-		const auto lane_reads = m_lane_reads;
+		const auto lane_reads   = m_lane_reads;
+		const auto path_results = m_path_results;
 		const auto finish = [&](bool valid) {
 			m_visiting.erase(inst);
+			if (cacheable && path_results == m_path_results && lane_reads == m_lane_reads) {
+				settled.emplace(inst, valid);
+				return valid;
+			}
 			// A lane read can skip a cyclic operand under its own EXEC mask. Only
 			// reuse uniform proofs which traversed the whole unmasked expression.
 			if (valid && cacheable && (!require_uniform || lane_reads == m_lane_reads))
@@ -367,7 +388,10 @@ private:
 	std::unordered_set<const Inst*> m_visiting;
 	std::unordered_set<const Inst*> m_validated_dependencies;
 	std::unordered_set<const Inst*> m_validated_uniform;
-	size_t                          m_lane_reads = 0;
+	std::unordered_map<const Inst*, bool> m_settled_dependencies;
+	std::unordered_map<const Inst*, bool> m_settled_uniform;
+	size_t                          m_lane_reads   = 0;
+	size_t                          m_path_results = 0; // Results that depend on the path taken.
 };
 
 // Emits one x86 function per plan. Each value, per EXEC-mask context, is a memoized thunk with a
@@ -1518,6 +1542,19 @@ bool WalkedImageActive(const ResourcePlan& plan, uint32_t image) {
 
 bool ValidateRuntimeValue(const ResourcePlan& program, Value value, RuntimeValueType type) {
 	return RuntimeValidator(program, type).Run(value);
+}
+
+struct RuntimeValueValidator::Impl {
+	RuntimeValidator validator;
+};
+
+RuntimeValueValidator::RuntimeValueValidator(const ResourcePlan& program, RuntimeValueType type)
+    : m_impl(std::make_unique<Impl>(Impl {RuntimeValidator(program, type)})) {}
+
+RuntimeValueValidator::~RuntimeValueValidator() = default;
+
+bool RuntimeValueValidator::Validate(Value value) {
+	return m_impl->validator.Run(value);
 }
 
 bool ValidateWaveUniformValue(const ResourcePlan& program, Value value) {
