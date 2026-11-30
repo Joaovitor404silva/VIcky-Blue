@@ -8,6 +8,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -19,6 +20,7 @@ class CommandBuffer;
 class PageManager;
 class RenderContext;
 class RenderExecutor;
+class StreamBuffer;
 struct ImageHeapTestAccess;
 
 // Guest image tables that shaders index by GPU-computed offsets, kept resident in one bindless
@@ -41,7 +43,17 @@ public:
 	             ShaderRecompiler::IR::ImageHeapView&          result) override;
 	// Image discovery: resolves new elements and rediscovers changed images.
 	void Rebind(RenderExecutor& executor);
-	// Recording: uploads slots, moves resident images to their read layout and binds the array.
+	// Whether enough is unpublished that work which does not use the heap should publish it. A
+	// program can acquire views without using the heap: a table with no images leaves its flag
+	// unset. Forgets views with nothing to upload, so only changes count. The limits ask for a
+	// Publish but do not cap what one acquisition adds. Linear in the views acquired since the
+	// last call or Publish, plus those it kept.
+	[[nodiscard]] bool ShouldPublish();
+	// After Rebind: uploads the acquired views, retires released elements and returns images to
+	// their read layout. Commit does this too; work that is dropped instead needs it as well, or
+	// its changes pile up. Records transfers and barriers, so it must be outside rendering.
+	void Publish(CommandBuffer& buffer);
+	// Recording: publishes and binds the array.
 	void Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point, vk::PipelineLayout layout);
 	// CPU write fault, on any thread.
 	void InvalidateMemory(uint64_t address, uint64_t size);
@@ -129,6 +141,8 @@ private:
 	uint32_t Intern(View& view, uint32_t kind, const Key& key);
 	void     Release(uint32_t entry);
 	void     Retire();
+	void     Upload(CommandBuffer& buffer, StreamBuffer& stream, Buffer& target,
+	                std::span<const uint32_t> slots, uint64_t target_offset);
 	void     Mark(uint32_t index, State state);
 	template <typename Fn>
 	bool     ForEachChanged(Fn&& fn);
@@ -143,7 +157,7 @@ private:
 	PageManager&                         m_page_manager;
 	std::mutex                           m_mutex; // Fault-visible Memory state and m_memories.
 	std::vector<std::unique_ptr<Memory>> m_memories;
-	std::vector<View*>                   m_active; // Acquired since the last commit.
+	std::vector<View*>                   m_active; // Acquired since the last Publish, less forgotten.
 	uint64_t                             m_draw         = 1;
 	uint64_t                             m_suspend_draw = 0; // m_draw at the last suspend point.
 	std::vector<ShaderRecompiler::IR::ImageResource>  m_profiles;

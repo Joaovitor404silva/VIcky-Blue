@@ -1914,26 +1914,21 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(
 	return pipeline;
 }
 
-// For logs: why a dispatch had to have its pipeline. These are the rules of MaySkipDispatch that
-// apply, all of them; without async compute, no dispatch is skipped whatever they say. "none"
-// means that a build ahead failed.
+// For logs: why a dispatch had to have its pipeline. Without async compute, no dispatch is skipped
+// whatever the rules say. "none" means that a build ahead failed.
 static std::string NeededFor(const ShaderComputeInputInfo& input_info, bool async_compute) {
-	const auto& info = input_info.stage.module->info.info;
+	const auto  blockers = GetSkipBlockers(input_info.stage);
 	std::string reasons;
 	const auto  add = [&](bool applies, const char* reason) {
 		if (applies) reasons += fmt::format("{}{}", reasons.empty() ? "" : ", ", reason);
 	};
 	add(!async_compute, "async compute off");
-	add(HasShaderBufferWrites(input_info.stage), "buffer writes");
-	add(info.uses_gds, "GDS");
-	add(info.uses_dma, "DMA");
-	add(info.uses_image_heap, "image heap");
-	add(std::ranges::any_of(info.images,
-	                        [](const auto& image) { return image.atomic || image.atomic64; }),
-	    "image atomics");
-	add(std::ranges::any_of(info.images, [](const auto& image) {
-		    return image.written && image.numeric_class != Prospero::TextureNumericClass::Float;
-	    }), "integer image writes");
+	add((blockers & SkipBlocker::BufferWrites) != 0u, "buffer writes");
+	add((blockers & SkipBlocker::Gds) != 0u, "GDS");
+	add((blockers & SkipBlocker::Dma) != 0u, "DMA");
+	add((blockers & SkipBlocker::ImageHeap) != 0u, "image heap");
+	add((blockers & SkipBlocker::ImageAtomics) != 0u, "image atomics");
+	add((blockers & SkipBlocker::IntegerImageWrites) != 0u, "integer image writes");
 	return reasons.empty() ? "none" : reasons;
 }
 

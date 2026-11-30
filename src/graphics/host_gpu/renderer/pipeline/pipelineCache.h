@@ -240,6 +240,7 @@ public:
 	bool ComputePipelineReady(const ShaderModule& module);
 	const ShaderModule* GetComputeProgram(const HW::ComputeShaderInfo& regs,
 	                                      ShaderComputeInputInfo&      input_info);
+	[[nodiscard]] bool AsyncCompute() const { return m_async_compute; }
 
 	// Without `required`, a pipeline still building is returned empty and its draw is skipped,
 	// unless KYTY_ASYNC_GRAPHICS=0.

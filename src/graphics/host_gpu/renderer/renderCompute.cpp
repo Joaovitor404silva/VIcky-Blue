@@ -235,6 +235,29 @@ static void CacheDmaBases(RenderContext& context, const ShaderStageRuntime& stag
 	for (const auto [low, high]: info.user_address_bases) back(user[low], user[high]);
 }
 
+// True if the dispatch is skipped because its pipeline is still building (see GetSkipBlockers).
+// Pages near the DMA bases it is known to read are cached all the same, for the shaders after it.
+// If it uses the image heap, its changes are published as a recorded dispatch would do. If not,
+// those left by it or by earlier work are published once enough have built up.
+static bool SkipWhileBuilding(RenderExecutor& executor, RenderContext& context,
+                              CommandBuffer& buffer, const ShaderStageRuntime& stage) {
+	auto&       cache = context.GetPipelineCache();
+	const auto& info  = stage.module->info.info;
+	if (!cache.AsyncCompute() || GetSkipBlockers(stage) != 0u ||
+	    cache.ComputePipelineReady(*stage.module)) {
+		return false;
+	}
+	auto&      heap    = context.GetImageHeap();
+	const bool publish = info.uses_image_heap || heap.ShouldPublish();
+	if (info.uses_dma || publish) buffer.EndRendering();
+	if (info.uses_dma) CacheDmaBases(context, stage);
+	if (publish) {
+		heap.Rebind(executor);
+		heap.Publish(buffer);
+	}
+	return true;
+}
+
 // Recognized traversals trace the mirror of the TLAS whose header address the shader loads from
 // scalar data.
 static void PrepareRayQuery(RenderContext& context, const ShaderStageRuntime& stage,
@@ -345,22 +368,6 @@ static bool SkipRayTracing(const ShaderStageRuntime& stage) {
 	return skip;
 }
 
-// TEMPORARY WORKAROUND: async compute skips a dispatch while its pipeline builds. Later GPU work
-// may take addresses, counts or indirect arguments from buffers and GDS, and stale ones can hang
-// the GPU, so only a dispatch that writes nothing but non-integer images is skipped. This lowers
-// the risk but proves nothing: an image can steer later work too. O(bound resources).
-// NeededFor in pipelineCache.cpp names these rules in the log; keep the two in step.
-static bool MaySkipDispatch(const ShaderComputeInputInfo& input_info) {
-	using Prospero::TextureNumericClass;
-	const auto& info = input_info.stage.module->info.info;
-	return !info.uses_gds && !info.uses_dma && !info.uses_image_heap &&
-	       !HasShaderBufferWrites(input_info.stage) &&
-	       std::ranges::none_of(info.images, [](const auto& image) {
-		       return image.atomic || image.atomic64 ||
-		              (image.written && image.numeric_class != TextureNumericClass::Float);
-	       });
-}
-
 // Debug aid: with KYTY_GPU_FAULT_TRACE set, every compute dispatch is named on stderr and then
 // submitted and waited for, so the last line before a device loss names the dispatch at fault.
 static void TraceDispatch(RenderContext& context, uint64_t shader_hash, uint32_t x, uint32_t y,
@@ -447,9 +454,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		thread_group_z = input_info.workgroup_counts[2];
 	}
 
-	// Its pipeline is still building: skipped if nothing but images depends on it (async compute).
-	if (MaySkipDispatch(input_info) &&
-	    !m_context.GetPipelineCache().ComputePipelineReady(*input_info.stage.module)) {
+	if (SkipWhileBuilding(*this, m_context, buffer, input_info.stage)) {
 		ResetBindings();
 		return;
 	}
@@ -601,9 +606,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	input_info.indirect_args_address = args_addr;
 	m_context.GetImageHeap().BeginDraw();
 	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info)) return;
-	// Its pipeline is still building: skipped if nothing but images depends on it (async compute).
-	if (MaySkipDispatch(input_info) &&
-	    !m_context.GetPipelineCache().ComputePipelineReady(*input_info.stage.module)) {
+	if (SkipWhileBuilding(*this, m_context, buffer, input_info.stage)) {
 		ResetBindings();
 		return;
 	}

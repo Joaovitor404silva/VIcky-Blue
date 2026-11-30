@@ -113,6 +113,9 @@ Known state:
     skipped while their modules or pipelines build in the background. This can leave out real
     work, such as a texture that is written only once. `KYTY_ASYNC_GRAPHICS=0` and
     `KYTY_ASYNC_COMPUTE=0` make them wait instead, with longer freezes.
+    Reading through DMA or the image heap no longer keeps such a dispatch from being skipped.
+    After a skipped DMA read, a later shader can be the first to read a page that is not cached
+    yet, as zero. `KYTY_SKIP_DMA_HEAP=0` makes dispatches that use either wait again.
     Tracked in [#62](https://github.com/wololo-wololo/VIcky-Blue/issues/62).
   - With `--shader-cache`, a store from another recompiler build is rebuilt in the background from
     saved recipes while the title runs.

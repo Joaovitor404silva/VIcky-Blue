@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstring>
 #include <iterator>
 #include <xxhash.h>
 
@@ -713,17 +714,42 @@ void ImageHeap::WriteDescriptors() {
 	m_writes.clear();
 }
 
-void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
-                       vk::PipelineLayout layout) {
+// Never waits: that would submit the command buffer, and callers may have saved its handle. When
+// the stream buffer has no free room, the slots get a buffer of their own for this tick.
+void ImageHeap::Upload(CommandBuffer& buffer, StreamBuffer& stream, Buffer& target,
+                       std::span<const uint32_t> slots, uint64_t target_offset) {
+	const auto size = slots.size_bytes();
+	if (const auto [mapped, offset] = stream.Map(size, sizeof(uint32_t), false);
+	    mapped != nullptr) {
+		std::memcpy(mapped, slots.data(), size);
+		stream.Commit();
+		target.CopyFrom(buffer, stream, offset, target_offset, size);
+		return;
+	}
+	auto& scheduler = m_context.GetCommandScheduler();
+	auto  temporary = std::make_unique<Buffer>(m_context.GetGraphics(), scheduler,
+	                                           MemoryUsage::Upload, 0,
+	                                           vk::BufferUsageFlagBits::eTransferSrc, size);
+	std::memcpy(temporary->Mapped().data(), slots.data(), size);
+	temporary->Flush(0, size);
+	target.CopyFrom(buffer, *temporary, 0, target_offset, size);
+	scheduler.DeferOperation([owner = std::move(temporary)]() mutable { owner.reset(); });
+}
+
+bool ImageHeap::ShouldPublish() {
+	std::erase_if(m_active,
+	              [](const View* view) { return view->dirty_begin == view->dirty_end; });
+	return m_active.size() >= 16u || m_released.size() >= IR::ImageHeapCapacity / 64u;
+}
+
+void ImageHeap::Publish(CommandBuffer& buffer) {
 	KYTY_PROFILER_FUNCTION();
 	for (auto* view: m_active) {
 		if (view->dirty_begin == view->dirty_end) continue;
 		const auto slots  = std::span(view->slots).subspan(view->dirty_begin,
 		                                                   view->dirty_end - view->dirty_begin);
 		auto&      stream = m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
-		const auto offset = stream.Copy(slots.data(), slots.size_bytes(), sizeof(uint32_t));
-		view->buffer->CopyFrom(buffer, stream, offset, view->dirty_begin * sizeof(uint32_t),
-		                       slots.size_bytes());
+		Upload(buffer, stream, *view->buffer, slots, view->dirty_begin * sizeof(uint32_t));
 		view->dirty_begin = view->dirty_end = 0;
 	}
 	m_active.clear();
@@ -762,6 +788,11 @@ void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
 		               buffer.Handle());
 		return true;
 	});
+}
+
+void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
+                       vk::PipelineLayout layout) {
+	Publish(buffer);
 	buffer.Handle().bindDescriptorSets(bind_point, layout, IR::ImageHeapSet, 1, &m_set, 0,
 	                                   nullptr);
 }
