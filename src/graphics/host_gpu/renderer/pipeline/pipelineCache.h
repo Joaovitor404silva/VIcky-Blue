@@ -16,6 +16,7 @@
 #include "graphics/shader/rectListShader.h"
 #include "graphics/shader/shader.h"
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -323,6 +324,8 @@ private:
 	// loaded and written, which never overlap.
 	size_t                        m_saved_optimized_size = 0;
 	size_t                        m_saved_fast_size      = 0;
+	// What the driver cache files hold together, for DriverCacheSaveInterval. Any thread.
+	std::atomic<uint64_t>         m_driver_cache_bytes {0};
 	std::filesystem::path         m_driver_cache_path;
 	std::filesystem::path         m_fast_driver_cache_path;
 	std::chrono::steady_clock::time_point m_next_driver_cache_save;
@@ -412,6 +415,8 @@ private:
 	// has its layouts.
 	void QueueOptimized(Pipeline& pipeline, std::function<void(Pipeline&)> build);
 	void InitializeDriverCache();
+	// The least time between two saves during a run.
+	[[nodiscard]] std::chrono::steady_clock::duration DriverCacheSaveInterval() const;
 	vk::PipelineCache LoadDriverCache(const std::filesystem::path& path, size_t& saved_size) const;
 	// Marks the driver cache changed and, once per interval, has the store thread write it.
 	void CheckpointDriverCache();

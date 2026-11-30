@@ -52,7 +52,12 @@ namespace Libs::Graphics {
 
 namespace {
 
-constexpr auto DriverCacheSaveInterval = std::chrono::minutes {1};
+// A save fetches and writes the whole cache, whose size it also needs in memory: past 256 MiB,
+// the least time between saves grows with it, up to the maximum. Only a checkpoint after a new
+// pipeline starts a save during a run; a clean exit saves what is left.
+constexpr auto     DriverCacheMinSaveInterval    = std::chrono::minutes {1};
+constexpr auto     DriverCacheMaxSaveInterval    = std::chrono::minutes {5};
+constexpr uint64_t DriverCacheSaveBytesPerSecond = (256ull << 20u) / 60u;
 
 bool ShaderTraceEnabled() {
 	static const bool enabled = std::getenv("KYTY_SHADER_TRACE") != nullptr;
@@ -787,7 +792,7 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
                              ShaderRecompiler::IR::ImageHeapSource* image_heap,
                              const std::filesystem::path&           shader_store)
     : m_graphics(graphics), m_image_heap(image_heap),
-      m_next_driver_cache_save(std::chrono::steady_clock::now() + DriverCacheSaveInterval) {
+      m_next_driver_cache_save(std::chrono::steady_clock::now() + DriverCacheMinSaveInterval) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 	if (const char* text = std::getenv("KYTY_PIPELINE_FAST_BUILD"); text != nullptr) {
 		m_fast_build = std::string_view(text) != "0";
@@ -1002,6 +1007,14 @@ void PipelineCache::InitializeDriverCache() {
 		    std::filesystem::path("_PipelineCache") / (title_id + ".fast.bin");
 		m_driver_caches.fast = LoadDriverCache(m_fast_driver_cache_path, m_saved_fast_size);
 	}
+	m_driver_cache_bytes     = m_saved_optimized_size + m_saved_fast_size;
+	m_next_driver_cache_save = std::chrono::steady_clock::now() + DriverCacheSaveInterval();
+}
+
+std::chrono::steady_clock::duration PipelineCache::DriverCacheSaveInterval() const {
+	return std::clamp<std::chrono::steady_clock::duration>(
+	    std::chrono::seconds {m_driver_cache_bytes.load() / DriverCacheSaveBytesPerSecond},
+	    DriverCacheMinSaveInterval, DriverCacheMaxSaveInterval);
 }
 
 vk::PipelineCache PipelineCache::LoadDriverCache(const std::filesystem::path& cache_path,
@@ -1083,7 +1096,7 @@ void PipelineCache::CheckpointDriverCache() {
 	m_driver_cache_dirty = true;
 	if (const auto now = std::chrono::steady_clock::now(); now >= m_next_driver_cache_save) {
 		m_driver_cache_dirty     = false;
-		m_next_driver_cache_save = now + DriverCacheSaveInterval;
+		m_next_driver_cache_save = now + DriverCacheSaveInterval();
 		// The cache objects are internally synchronized, so pipelines may be created meanwhile.
 		m_store.Post([this] { WriteDriverCaches(); });
 	}
@@ -1105,6 +1118,7 @@ void PipelineCache::WriteDriverCaches() {
 	if (m_driver_caches.fast != nullptr) {
 		WriteDriverCache(m_driver_caches.fast, m_fast_driver_cache_path, m_saved_fast_size);
 	}
+	m_driver_cache_bytes = m_saved_optimized_size + m_saved_fast_size;
 }
 
 void PipelineCache::WriteDriverCache(vk::PipelineCache            cache,
