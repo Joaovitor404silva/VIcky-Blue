@@ -349,6 +349,7 @@ static bool SkipRayTracing(const ShaderStageRuntime& stage) {
 // may take addresses, counts or indirect arguments from buffers and GDS, and stale ones can hang
 // the GPU, so only a dispatch that writes nothing but non-integer images is skipped. This lowers
 // the risk but proves nothing: an image can steer later work too. O(bound resources).
+// NeededFor in pipelineCache.cpp names these rules in the log; keep the two in step.
 static bool MaySkipDispatch(const ShaderComputeInputInfo& input_info) {
 	using Prospero::TextureNumericClass;
 	const auto& info = input_info.stage.module->info.info;

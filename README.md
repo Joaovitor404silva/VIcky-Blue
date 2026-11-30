@@ -104,6 +104,17 @@ Known state:
 - The black loading phase before the intro now takes about 35 s instead of about 3 min: guest
   memory unmaps no longer wait for the display flip on the GPU thread
   ([#41](https://github.com/wololo-wololo/VIcky-Blue/issues/41)).
+- The intro still freezes, for up to about a minute on a first visit. In the last test run most of
+  the longest freeze was compute pipelines built on the render thread because their dispatches
+  could not be skipped; other freezes are not explained yet. Some recent changes for this have
+  only been tested outside the title
+  ([#25](https://github.com/wololo-wololo/VIcky-Blue/issues/25), [#55](https://github.com/wololo-wololo/VIcky-Blue/issues/55)).
+  - Temporary workaround: draws, and dispatches that write nothing but non-integer images, are
+    skipped while their modules or pipelines build in the background. This can leave out real
+    work, such as a texture that is written only once. `KYTY_ASYNC_GRAPHICS=0` and
+    `KYTY_ASYNC_COMPUTE=0` make them wait instead, with longer freezes.
+  - With `--shader-cache`, a store from another recompiler build is rebuilt in the background from
+    saved recipes while the title runs.
 - Objects no longer pop in and out in the intro and the cell. Deleting an unknown voice port used to
   succeed; the title treats that success as a reason to keep only a random half, quarter or eighth
   of its scene list each frame. Fixed for

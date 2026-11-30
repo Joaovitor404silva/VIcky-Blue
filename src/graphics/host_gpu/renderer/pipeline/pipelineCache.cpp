@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/pipeline/spirvCleanup.h"
 
 #include "common/assert.h"
@@ -1919,6 +1920,29 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(
 	return pipeline;
 }
 
+// For logs: why a dispatch had to have its pipeline. These are the rules of MaySkipDispatch that
+// apply, all of them; without async compute, no dispatch is skipped whatever they say. "none"
+// means that a build ahead failed.
+static std::string NeededFor(const ShaderComputeInputInfo& input_info, bool async_compute) {
+	const auto& info = input_info.stage.module->info.info;
+	std::string reasons;
+	const auto  add = [&](bool applies, const char* reason) {
+		if (applies) reasons += fmt::format("{}{}", reasons.empty() ? "" : ", ", reason);
+	};
+	add(!async_compute, "async compute off");
+	add(HasShaderBufferWrites(input_info.stage), "buffer writes");
+	add(info.uses_gds, "GDS");
+	add(info.uses_dma, "DMA");
+	add(info.uses_image_heap, "image heap");
+	add(std::ranges::any_of(info.images,
+	                        [](const auto& image) { return image.atomic || image.atomic64; }),
+	    "image atomics");
+	add(std::ranges::any_of(info.images, [](const auto& image) {
+		    return image.written && image.numeric_class != Prospero::TextureNumericClass::Float;
+	    }), "integer image writes");
+	return reasons.empty() ? "none" : reasons;
+}
+
 PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info) {
 	KYTY_PROFILER_BLOCK("PipelineCache::CreatePipeline(Compute)", profiler::colors::RedA100);
 	PromoteOptimized();
@@ -1936,7 +1960,18 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
 				std::unique_lock lock(build->mutex);
 				// Not started: built here, not after every job queued before it.
 				if (std::exchange(build->claimed, true)) {
+					const auto start = std::chrono::steady_clock::now();
 					build->ready.wait(lock, [&] { return build->done; });
+					const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+					                    std::chrono::steady_clock::now() - start)
+					                    .count();
+					if (ms >= 100) {
+						Log::WriteToConsoleAndLog(fmt::format(
+						    "compute pipeline wait on the render thread: {} ms, {:016x}, "
+						    "shader=0x{:016x}, needed for: {}\n",
+						    ms, module.id, module.info.shader_hash,
+						    NeededFor(input_info, m_async_compute)));
+					}
 				}
 				success = build->success;
 				if (success) {
@@ -1977,8 +2012,10 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
 		CreatePipelineInternal(m_graphics, pipeline, module, m_driver_caches, FirstBuild());
 		LogSlowPipeline("compute", pipeline, std::array<const ShaderModule*, 1> {&module}, start);
 		if (std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(100)) {
-			Log::WriteToConsoleAndLog(
-			    fmt::format("compute pipeline on the render thread: {:016x} ({})\n", module.id, recipe));
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "compute pipeline on the render thread: {:016x} ({}), shader=0x{:016x}, needed for: {}\n",
+			    module.id, recipe, module.info.shader_hash,
+			    NeededFor(input_info, m_async_compute)));
 		}
 	}
 	QueueOptimized(pipeline, [this, module = std::make_shared<ShaderModule>(module)](Pipeline& layouts) {
