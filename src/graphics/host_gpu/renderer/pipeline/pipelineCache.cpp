@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
@@ -292,6 +293,66 @@ bool PipelineCache::Program::RefreshCallSource(const ShaderRecompiler::IR::SrtRu
 	return revision != call_source->revision;
 }
 
+bool PipelineCache::Program::SelectCalleePlan() {
+	constexpr size_t MaxCalleePlans = 32;
+	const auto hash = [](std::span<const uint32_t> code) {
+		return XXH3_64bits(code.data(), code.size_bytes());
+	};
+	const auto code = FunctionCode();
+	// A relink can end up with the same code again.
+	if (!plan_code.empty() && std::ranges::equal(plan_code, code)) return true;
+	const auto code_hash = hash(code);
+	const auto found     = std::ranges::find_if(callee_plans, [&](const auto& saved) {
+		return saved->hash == code_hash && std::ranges::equal(saved->code, code);
+	});
+	std::unique_ptr<CalleePlan> selected;
+	if (found != callee_plans.end()) {
+		selected = std::move(*found);
+		callee_plans.erase(found);
+	}
+
+	auto& classes = specialization.buffer_layout_classes;
+	if (!plan_code.empty()) {
+		auto saved  = std::make_unique<CalleePlan>();
+		saved->hash = hash(plan_code);
+		saved->code = std::move(plan_code);
+		saved->plan = std::move(resource_plan);
+		saved->classes = std::move(classes);
+		// Copies of guest tables, which the next materialization reads again. Assigning {} would
+		// keep their memory. The walker's scratch stays: it is sized once, with the walker.
+		saved->plan.material_keys = std::vector<uint32_t>();
+		for (auto& keys: saved->plan.selector_keys) keys.values = std::vector<uint32_t>();
+		callee_plans.push_back(std::move(saved));
+		if (callee_plans.size() > MaxCalleePlans) {
+			if (std::has_single_bit(++plan_evictions)) {
+				PipelineCacheLog("shader=0x{:016x}: dropped {} callee plans so far, at most {} saved",
+				                 callee_plans.front()->plan.shader_hash, plan_evictions,
+				                 MaxCalleePlans);
+			}
+			callee_plans.erase(callee_plans.begin());
+		}
+	}
+	plan_code     = {};
+	resource_plan = {};
+	classes       = {};
+	if (selected == nullptr) return false;
+	resource_plan              = std::move(selected->plan);
+	classes                    = std::move(selected->classes);
+	plan_code                  = std::move(selected->code);
+	resource_plan.source_reads = call_source->reads;
+	if (std::has_single_bit(++plan_reuses)) {
+		PipelineCacheLog("shader=0x{:016x}: callee plan reused {} times, {} other sets",
+		                 resource_plan.shader_hash, plan_reuses, callee_plans.size());
+	}
+	return true;
+}
+
+void PipelineCache::Program::SetCalleePlan(ShaderRecompiler::IR::ResourcePlan plan) {
+	resource_plan   = std::move(plan);
+	const auto code = FunctionCode();
+	plan_code.assign(code.begin(), code.end());
+}
+
 // Modules differing only in the layouts of unbound buffers are shared unless
 // KYTY_SHARE_UNBOUND_BUFFERS is 0.
 static bool ShareUnboundBuffers() {
@@ -520,7 +581,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		ShaderModule* module      = nullptr;
 		bool          specialized = true;
 		if (cached.call_source) {
-			source_changed = cached.RefreshCallSource(runtime);
+			source_changed = cached.RefreshCallSource(runtime) && !cached.SelectCalleePlan();
 			if (!source_changed) module = cached.FindModule<true>(runtime, push_data, specialized);
 		} else {
 			module = cached.FindModule<false>(runtime, push_data, specialized);
@@ -555,6 +616,20 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			return nullptr;
 		}
 	}
+	const auto  translate_start = std::chrono::steady_clock::now();
+	const char* reason          = entry == m_program_cache.end() ? "new program"
+	                              : source_changed               ? "new callees"
+	                                                             : "new variant";
+	const auto log_slow_translation = [&] {
+		const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+		                    std::chrono::steady_clock::now() - translate_start)
+		                    .count();
+		if (ms >= 100) {
+			PipelineCacheLog("slow translation: {} ms, shader=0x{:016x} stage={} reason={}{}", ms,
+			                 params.hash, ShaderRecompiler::StageName(options.stage), reason,
+			                 m_speculative ? " (lookahead)" : "");
+		}
+	};
 	auto* current = entry == m_program_cache.end() ? &source : entry->second.call_source.get();
 	ShaderRecompiler::TranslateResult translated;
 	try {
@@ -581,6 +656,8 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			m_program_cache.emplace(m_lookup_key, Program {.skip_dispatch = true});
 		} else {
 			entry->second.skip_dispatch = true;
+			// The whole program stays skipped, so its saved plans are never used again.
+			entry->second.callee_plans = std::vector<std::unique_ptr<Program::CalleePlan>>();
 		}
 		return nullptr;
 	}
@@ -592,11 +669,12 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		if (plan.runtime_layout_min_candidates == 0u && translated.program.blocks.size() >= 64u) {
 			plan.runtime_layout_min_candidates = 2u;
 		}
+		log_slow_translation();
 		entry = m_program_cache.emplace(m_lookup_key, Program {
-		    .call_source   = std::move(retained),
-		    .resource_plan = std::move(plan),
+		    .call_source = std::move(retained),
 		}).first;
 		auto& program = entry->second;
+		program.SetCalleePlan(std::move(plan));
 		if (!ShaderRecompiler::IR::MaterializeResources(
 		        program.resource_plan, runtime, program.resources, program.specialization)) {
 			if (m_speculative) {
@@ -618,12 +696,15 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		if (plan.runtime_layout_min_candidates == 0u && translated.program.blocks.size() >= 64u) {
 			plan.runtime_layout_min_candidates = 2u;
 		}
-		entry->second.resource_plan = std::move(plan);
+		log_slow_translation();
+		entry->second.SetCalleePlan(std::move(plan));
 		bool specialized = true;
 		if (const auto* module = entry->second.FindModule<true>(runtime, push_data, specialized)) {
 			return bind(*module);
 		}
 		if (!specialized) return SkipRespecialization(entry->second, params.hash, options.stage);
+	} else {
+		log_slow_translation();
 	}
 	entry->second.KeepBufferLayouts();
 	if (const auto& program = entry->second; !program.modules.empty()) {
@@ -682,12 +763,17 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	// A program that respecializes on its buffers alone keeps meeting new table states (a
 	// captured compute shader compiled seven modules of seconds each in one cutscene): its tables
 	// take runtime layouts from now on, so later states share the module compiled next.
+	const auto buffers_respecialized = [](const Program& program) {
+		const auto code = program.FunctionCode();
+		for (auto module = program.modules.rbegin(); module != program.modules.rend(); ++module) {
+			if (!std::ranges::equal(module->function_code, code)) continue;
+			return module->specialization.buffers != program.specialization.buffers;
+		}
+		return false;
+	};
 	if (auto& program = entry->second;
-	    !program.modules.empty() && program.resource_plan.runtime_layout_min_candidates == 0u &&
-	    program.modules.back().specialization.buffers != program.specialization.buffers &&
-	    std::ranges::any_of(program.modules, [&](const ShaderModule& m) {
-		    return std::ranges::equal(m.function_code, program.FunctionCode());
-	    })) {
+	    program.resource_plan.runtime_layout_min_candidates == 0u &&
+	    buffers_respecialized(program)) {
 		program.resource_plan.runtime_layout_min_candidates = 2u;
 		PipelineCacheLog("shader=0x{:016x}: buffer tables respecialized, runtime layouts from now on",
 		                 params.hash);
