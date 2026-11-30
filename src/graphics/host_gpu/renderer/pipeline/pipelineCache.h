@@ -259,35 +259,18 @@ private:
 		ShaderRecompiler::IR::ResourceSnapshot       resources;
 		ShaderRecompiler::IR::ResourceSpecialization specialization;
 		std::vector<ShaderModule>                    modules;
+		// Observed by cache tests, including translations that reuse a module.
+		uint64_t                                     translations = 0;
 		bool                                         skip_dispatch = false;
 		// Set once a dispatch was skipped because the program no longer specialized.
 		bool                                         respecialization_reported = false;
 		bool                                         sharing_reported          = false;
-		// The callee code of resource_plan (empty while there is no plan), and the plans of the
-		// program's other callee sets, latest last. The guest switches between sets, and
-		// extracting a plan is slow.
-		struct CalleePlan {
-			uint64_t                           hash = 0; // Of the code.
-			std::vector<uint32_t>              code;
-			ShaderRecompiler::IR::ResourcePlan plan;
-			// The set's part of the specialization that builds up over materializations.
-			decltype(ShaderRecompiler::IR::ResourceSpecialization::buffer_layout_classes) classes;
-		};
-		std::vector<uint32_t>                    plan_code;
-		std::vector<std::unique_ptr<CalleePlan>> callee_plans;
-		uint64_t                                 plan_reuses    = 0;
-		uint64_t                                 plan_evictions = 0;
 
 		[[nodiscard]] std::span<const uint32_t> FunctionCode() const;
-		// After the callees changed: keeps resource_plan for its own callee set and takes the plan
-		// of the current one. Without one it returns false, and SetCalleePlan must follow.
-		// O(code + reads + selector groups + saved plans), with at most MaxCalleePlans saved,
-		// besides freeing the plan that it drops for a new one.
-		bool SelectCalleePlan();
-		void SetCalleePlan(ShaderRecompiler::IR::ResourcePlan plan);
 		// Gives unbound buffers the layouts of the latest modules of the same code that have one,
 		// before a module is compiled: O(modules * resources).
 		void KeepBufferLayouts();
+		// True only when the selected callee variant needs a resource plan translated.
 		bool RefreshCallSource(const ShaderRecompiler::IR::SrtRuntime& runtime);
 		// Returns the module matching the current resources exactly, else one that covers them
 		// (SpecializationCovers), else null: O(modules * resources). `specialized` is false
