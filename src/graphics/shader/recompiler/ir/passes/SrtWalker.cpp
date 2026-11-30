@@ -177,15 +177,91 @@ public:
 	                          bool wave_uniform = false)
 	    : m_program(program), m_type(type), m_wave_uniform(wave_uniform) {}
 
-	// Later runs reuse results that depend on neither the path to the value nor an EXEC mask, so
-	// the program must not change between runs.
+	// Later runs reuse results that do not depend on the path to the value, so the program must
+	// not change between runs. Accepted values that cannot reach a cycle are visited once per
+	// mode and EXEC mask. Those that can may still be visited many times.
 	bool Run(Value value) {
-		m_validated_dependencies.clear();
-		m_validated_uniform.clear();
+		// Clearing an empty set can still cost its bucket count.
+		if (!m_validated_dependencies.empty()) m_validated_dependencies.clear();
+		if (!m_validated_uniform.empty()) m_validated_uniform.clear();
 		return Validate(value);
 	}
 
 private:
+	struct MaskedValue {
+		const Inst* inst = nullptr;
+		Value       mask;
+
+		bool operator==(const MaskedValue& other) const {
+			return inst == other.inst && mask == other.mask;
+		}
+	};
+	struct MaskedValueHash {
+		size_t operator()(const MaskedValue& key) const {
+			// Immediate masks share a hash. There are only two of them.
+			const auto mask = std::hash<const Inst*> {}(key.mask.TryInstruction());
+			return std::hash<const Inst*> {}(key.inst) ^
+			       static_cast<size_t>(mask * 0x9e3779b97f4a7c15ull);
+		}
+	};
+
+	// Whether a cycle can be reached over the edges that Validate may follow. In a depth-first
+	// search, the first value of a cycle to finish has a successor on that cycle still open, and
+	// the mark then spreads to every value that reaches it. O(values + edges) over all calls.
+	// Without a type to check, only a lane read's value is followed, not its mask.
+	bool ReachesCycle(const Inst* root) {
+		enum : uint8_t { Open, Acyclic, Cyclic };
+		if (const auto found = m_cycles.find(root); found != m_cycles.end()) {
+			return found->second == Cyclic;
+		}
+		struct Frame {
+			const Inst* inst   = nullptr;
+			size_t      edge   = 0;
+			bool        cyclic = false;
+		};
+		std::vector<Frame> stack {Frame {root}};
+		m_cycles.emplace(root, Open);
+		while (true) {
+			auto& frame = stack.back();
+			if (frame.edge <= frame.inst->NumArgs()) {
+				const auto edge = frame.edge++;
+				if (m_type == RuntimeValueType::Any && edge == 1u &&
+				    frame.inst->GetOpcode() == ValueOpcode::ReadFirstLane) {
+					continue;
+				}
+				const auto  next = edge < frame.inst->NumArgs() ? frame.inst->Arg(edge)
+				                                                : SrtValue(*frame.inst);
+				const auto* inst = next.Resolve().TryInstruction();
+				if (inst == nullptr) continue;
+				const auto [found, inserted] = m_cycles.emplace(inst, Open);
+				if (inserted) {
+					stack.push_back(Frame {inst});
+				} else if (found->second != Acyclic) {
+					frame.cyclic = true;
+				}
+				continue;
+			}
+			const bool cyclic    = frame.cyclic;
+			m_cycles[frame.inst] = cyclic ? Cyclic : Acyclic;
+			stack.pop_back();
+			if (stack.empty()) return cyclic;
+			stack.back().cyclic |= cyclic;
+		}
+	}
+
+	// The flat buffer value that Validate follows from a ReadConst, or an empty value.
+	Value SrtValue(const Inst& inst) const {
+		if (m_type != RuntimeValueType::Integer || inst.GetOpcode() != ValueOpcode::ReadConst ||
+		    inst.NumArgs() != 2) {
+			return {};
+		}
+		const auto slot = inst.Arg(1).Resolve();
+		return slot.IsImmediate() && slot.GetType() == Type::U32 &&
+		               slot.U32() < m_program.srt_reads.size()
+		           ? m_program.srt_reads[slot.U32()].value
+		           : Value {};
+	}
+
 	bool ValidateArguments(const Inst& inst, bool require_uniform) {
 		for (size_t index = 0; index < inst.NumArgs(); index++) {
 			if (!Validate(inst.Arg(index), require_uniform)) return false;
@@ -224,6 +300,9 @@ private:
 				++m_path_results;
 				return true;
 			}
+		} else if (const auto found = m_settled_masked.find({inst, m_active_mask});
+		           found != m_settled_masked.end()) {
+			return found->second;
 		}
 		if (!m_visiting.insert(inst).second) {
 			++m_path_results;
@@ -235,6 +314,16 @@ private:
 			m_visiting.erase(inst);
 			if (cacheable && path_results == m_path_results && lane_reads == m_lane_reads) {
 				settled.emplace(inst, valid);
+				return valid;
+			}
+			// Without a cycle, nothing here can depend on the values being visited. The mask is
+			// the one at entry again. A rejection ends the run, so it is not worth a search.
+			if (valid && !ReachesCycle(inst)) {
+				if (cacheable) {
+					settled.emplace(inst, valid);
+				} else {
+					m_settled_masked.emplace(MaskedValue {inst, m_active_mask}, valid);
+				}
 				return valid;
 			}
 			// A lane read can skip a cyclic operand under its own EXEC mask. Only
@@ -390,6 +479,8 @@ private:
 	std::unordered_set<const Inst*> m_validated_uniform;
 	std::unordered_map<const Inst*, bool> m_settled_dependencies;
 	std::unordered_map<const Inst*, bool> m_settled_uniform;
+	std::unordered_map<MaskedValue, bool, MaskedValueHash> m_settled_masked; // Uniform mode.
+	std::unordered_map<const Inst*, uint8_t> m_cycles; // ReachesCycle's states.
 	size_t                          m_lane_reads   = 0;
 	size_t                          m_path_results = 0; // Results that depend on the path taken.
 };

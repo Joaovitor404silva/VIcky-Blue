@@ -10,6 +10,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace {
 
@@ -630,6 +631,194 @@ void TestSharedIntegerRuntimeDependencies() {
         "a completed masked lane read hid a cycle in an unmasked use");
 }
 
+// Without results kept per EXEC mask, and above lane reads, these take about 2^36 visits.
+void TestSharedMaskedRuntimeValues() {
+  Fixture fixture;
+  const auto lane = fixture.Emit(ValueOpcode::LaneId);
+  const auto active = fixture.Emit(ValueOpcode::IEqual32, {lane, Value(0u)});
+  const auto other = fixture.Emit(ValueOpcode::IEqual32, {lane, Value(1u)});
+  const auto shared = [&](Value value) {
+    for (uint32_t level = 0; level < 36; level++) {
+      const auto left = fixture.Emit(ValueOpcode::IAdd32, {value, Value(1u)});
+      const auto right = fixture.Emit(ValueOpcode::IMul32, {value, Value(3u)});
+      value = fixture.Emit(ValueOpcode::BitwiseXor32, {left, right});
+    }
+    return value;
+  };
+  const auto selected =
+      fixture.Emit(ValueOpcode::SelectU32, {active, Value(42u), lane});
+  const auto masked = shared(selected);
+  const auto first =
+      fixture.Emit(ValueOpcode::ReadFirstLane, {masked, active});
+  const auto second =
+      fixture.Emit(ValueOpcode::ReadFirstLane, {masked, other});
+  // Nothing below this lane read is slow, so only the values above it can be.
+  const auto above = shared(
+      fixture.Emit(ValueOpcode::ReadFirstLane, {selected, active}));
+  for (const auto type : {RuntimeValueType::Any, RuntimeValueType::Integer}) {
+    RuntimeValueValidator reused(fixture.program, type);
+    for (uint32_t round = 0; round < 2; round++) {
+      Check(reused.Validate(first) && reused.Validate(above),
+            "shared values under an EXEC mask or above a lane read were rejected");
+      Check(!reused.Validate(second) && !reused.Validate(masked),
+            "a result was reused under another EXEC mask or without one");
+    }
+  }
+}
+
+// A result found inside a cycle must not be reused outside it.
+void TestReusedCyclicRuntimeValues() {
+  for (const bool mask_first : {true, false}) {
+    // The back edge runs through an SRT read and a lane read's mask.
+    Fixture fixture;
+    const auto user = fixture.Emit(ValueOpcode::GetUserData,
+                                   {Value(static_cast<ScalarReg>(2))});
+    const auto read = fixture.Emit(
+        ValueOpcode::ReadConst,
+        {fixture.Emit(ValueOpcode::GetSrtResource), Value(0u)});
+    const auto mask = fixture.Emit(ValueOpcode::IEqual32, {user, read});
+    const auto first = fixture.Emit(ValueOpcode::ReadFirstLane, {user, mask});
+    fixture.program.srt_reads = {{first, 0}};
+    const auto check = [&](auto &&validate) {
+      const bool mask_valid = !mask_first || validate(mask);
+      const bool first_valid = validate(first);
+      Check(mask_valid && !first_valid && validate(mask),
+            "an SRT read or lane mask hid a cycle");
+    };
+    RuntimeValueValidator reused(fixture.program, RuntimeValueType::Integer);
+    check([&](Value value) { return reused.Validate(value); });
+    check([&](Value value) {
+      return ValidateRuntimeValue(fixture.program, value,
+                                  RuntimeValueType::Integer);
+    });
+  }
+
+  Fixture fixture;
+  const auto user = fixture.Emit(ValueOpcode::GetUserData,
+                                 {Value(static_cast<ScalarReg>(2))});
+  const auto selected =
+      fixture.Emit(ValueOpcode::SelectU32, {Value(true), user, user});
+  const auto outer =
+      fixture.Emit(ValueOpcode::ReadFirstLane, {selected, Value(true)});
+  const auto inner =
+      fixture.Emit(ValueOpcode::ReadFirstLane, {outer, Value(true)});
+  selected.Instruction()->SetArg(2, inner);
+  RuntimeValueValidator reused(fixture.program, RuntimeValueType::Any);
+  Check(reused.Validate(outer) && !reused.Validate(selected) &&
+            reused.Validate(outer) &&
+            !ValidateRuntimeValue(fixture.program, selected),
+        "a masked result hid a cycle in a later unmasked run");
+}
+
+// The validator's rules for the opcodes below, without keeping any results.
+class ReferenceValidator {
+public:
+  explicit ReferenceValidator(bool integer) : m_integer(integer) {}
+
+  bool Validate(Value value, bool uniform = true, Value mask = {}) {
+    value = value.Resolve();
+    const auto *inst = value.TryInstruction();
+    if (inst == nullptr) return true;
+    if (uniform && !mask.IsEmpty() && value == mask) return true;
+    if (!m_visiting.insert(inst).second) return !uniform;
+    const bool valid = ValidateInst(*inst, uniform, mask);
+    m_visiting.erase(inst);
+    return valid;
+  }
+
+private:
+  bool ValidateInst(const Inst &inst, bool uniform, Value mask) {
+    const auto op = inst.GetOpcode();
+    if (uniform) {
+      if (op == ValueOpcode::LaneId) return false;
+      if (op == ValueOpcode::GetUserData) return true;
+      if (op == ValueOpcode::ReadFirstLane) {
+        return (!m_integer || Validate(inst.Arg(1), false)) &&
+               Validate(inst.Arg(0), true, inst.Arg(1).Resolve());
+      }
+      if (op == ValueOpcode::SelectU32 && !mask.IsEmpty() &&
+          inst.Arg(0).Resolve() == mask) {
+        return (!m_integer || Validate(inst.Arg(2), false)) &&
+               Validate(inst.Arg(1), true, mask);
+      }
+    }
+    for (size_t index = 0; index < inst.NumArgs(); index++) {
+      if (!Validate(inst.Arg(index), uniform, mask)) return false;
+    }
+    return true;
+  }
+
+  bool m_integer;
+  std::unordered_set<const Inst *> m_visiting;
+};
+
+// New and reused validators must agree with the reference, in any order.
+void TestReusedRuntimeValidator() {
+  uint32_t state = 1;
+  const auto random = [&](size_t count) {
+    state ^= state << 13u;
+    state ^= state >> 17u;
+    state ^= state << 5u;
+    return static_cast<size_t>(state % count);
+  };
+  size_t accepted = 0, rejected = 0;
+  for (uint32_t graph = 0; graph < 400; graph++) {
+    Fixture fixture;
+    const auto lane = fixture.Emit(ValueOpcode::LaneId);
+    const std::array<Value, 4> masks{
+        fixture.Emit(ValueOpcode::IEqual32, {lane, Value(0u)}),
+        fixture.Emit(ValueOpcode::IEqual32, {lane, Value(1u)}),
+        fixture.Emit(ValueOpcode::IEqual32, {Value(2u), Value(2u)}),
+        Value(true)};
+    std::vector<Value> values{
+        Value(7u), lane,
+        fixture.Emit(ValueOpcode::GetUserData,
+                     {Value(static_cast<ScalarReg>(2))})};
+    std::vector<Value> selects;
+    for (uint32_t index = 0; index < 14; index++) {
+      const auto left = values[random(values.size())];
+      const auto right = values[random(values.size())];
+      const auto mask = masks[random(masks.size())];
+      switch (random(4)) {
+      case 0:
+        values.push_back(fixture.Emit(ValueOpcode::IAdd32, {left, right}));
+        break;
+      case 1:
+        values.push_back(fixture.Emit(ValueOpcode::ReadFirstLane, {left, mask}));
+        break;
+      default:
+        values.push_back(
+            fixture.Emit(ValueOpcode::SelectU32, {mask, left, right}));
+        selects.push_back(values.back());
+        break;
+      }
+    }
+    // Half of the graphs get back edges.
+    for (uint32_t edge = 0;
+         graph % 2u != 0 && edge < 2 && !selects.empty(); edge++) {
+      auto *select = selects[random(selects.size())].Instruction();
+      const auto arg = 1 + random(2);
+      select->SetArg(arg, values[random(values.size())]);
+    }
+    for (const auto type : {RuntimeValueType::Any, RuntimeValueType::Integer}) {
+      RuntimeValueValidator reused(fixture.program, type);
+      for (uint32_t query = 0; query < 40; query++) {
+        const auto value = values[random(values.size())];
+        const bool expected =
+            ReferenceValidator(type == RuntimeValueType::Integer)
+                .Validate(value);
+        (expected ? accepted : rejected)++;
+        Check(ValidateRuntimeValue(fixture.program, value, type) == expected,
+              "a new validator disagrees with the reference");
+        Check(reused.Validate(value) == expected,
+              "a reused validator disagrees with the reference");
+      }
+    }
+  }
+  Check(accepted > 1000 && rejected > 1000,
+        "the random graphs do not cover both results");
+}
+
 void TestConstantBufferBounds() {
   struct Case {
     uint32_t offset;
@@ -997,6 +1186,9 @@ int main() {
     TestSignedConversionDescriptorInputs();
     TestSignedMinDescriptorInputs();
     TestSharedIntegerRuntimeDependencies();
+    TestSharedMaskedRuntimeValues();
+    TestReusedCyclicRuntimeValues();
+    TestReusedRuntimeValidator();
     TestConstantBufferBounds();
     TestReadLaneElimination();
     TestCompleteWaveReduction();
