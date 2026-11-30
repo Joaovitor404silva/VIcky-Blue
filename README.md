@@ -113,6 +113,7 @@ Known state:
     skipped while their modules or pipelines build in the background. This can leave out real
     work, such as a texture that is written only once. `KYTY_ASYNC_GRAPHICS=0` and
     `KYTY_ASYNC_COMPUTE=0` make them wait instead, with longer freezes.
+    Tracked in [#62](https://github.com/wololo-wololo/VIcky-Blue/issues/62).
   - With `--shader-cache`, a store from another recompiler build is rebuilt in the background from
     saved recipes while the title runs.
 - Objects no longer pop in and out in the intro and the cell. Deleting an unknown voice port used to
