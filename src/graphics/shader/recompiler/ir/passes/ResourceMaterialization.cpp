@@ -2154,6 +2154,90 @@ void CanonicalizeIndirectMappingOffsets(const Program&          program,
 	}
 }
 
+// Whether buffer i's layout cannot change a result: see SpecializationCovers.
+static bool LayoutIsUnused(const ResourceSpecialization& specialization, const ResourcePlan& plan,
+                           const ResourceSnapshot& snapshot, size_t i) {
+	if (i >= plan.info.buffers.size() || i >= snapshot.buffers.size()) return false;
+	const auto& base   = plan.info.buffers[i];
+	const auto* source = Source(plan, base.source);
+	if (base.formatted || base.scalar || source == nullptr ||
+	    source->indirect_descriptor.has_value()) {
+		return false;
+	}
+	const auto& buffer = specialization.buffers[i];
+	if (buffer.indirect_root != BufferResource::NoIndirectBuffer || buffer.runtime_layout) {
+		return false;
+	}
+	ShaderBufferResource descriptor;
+	return DecodeBufferDescriptor(snapshot.buffers[i], descriptor) && descriptor.Base48() == 0u;
+}
+
+// Whether modules may be shared at all for these resources: see SpecializationCovers.
+static bool MayShareModules(const ResourcePlan& plan, const ResourceSnapshot& snapshot) {
+	if (plan.stage == ShaderType::Pixel) return true;
+	if (plan.stage != ShaderType::Compute) return false;
+	// Dispatches that specialized on guest memory are never consumed.
+	if (!snapshot.specialization_reads.empty()) return true;
+	// A consumed clear writes a metadata buffer that it does not read.
+	for (size_t i = 0; i < plan.info.buffers.size(); i++) {
+		const auto& buffer = plan.info.buffers[i];
+		if (!buffer.written || buffer.read) continue;
+		const auto*          source = Source(plan, buffer.source);
+		ShaderBufferResource descriptor;
+		if (source == nullptr || source->indirect_descriptor.has_value() ||
+		    i >= snapshot.buffers.size() ||
+		    !DecodeBufferDescriptor(snapshot.buffers[i], descriptor) ||
+		    descriptor.Base48() != 0u) {
+			return false;
+		}
+	}
+	return true;
+}
+
+// Whether two entries differ in nothing but the layout.
+static bool SameExceptLayout(ResourceSpecialization::Buffer        a,
+                             const ResourceSpecialization::Buffer& b) {
+	a.packed_stride   = b.packed_stride;
+	a.zero_stride_oob = b.zero_stride_oob;
+	return a == b;
+}
+
+bool SpecializationCovers(const ResourceSpecialization& module,
+                          const ResourceSpecialization& current, const ResourcePlan& plan,
+                          const ResourceSnapshot& snapshot) {
+	if (module.buffers.size() != current.buffers.size() || module.images != current.images ||
+	    module.samplers != current.samplers ||
+	    module.buffer_layout_classes != current.buffer_layout_classes) {
+		return false;
+	}
+	bool differs = false;
+	for (size_t i = 0; i < current.buffers.size(); i++) {
+		if (module.buffers[i] == current.buffers[i]) continue;
+		if (!SameExceptLayout(module.buffers[i], current.buffers[i]) ||
+		    !LayoutIsUnused(current, plan, snapshot, i)) {
+			return false;
+		}
+		differs = true;
+	}
+	return !differs || MayShareModules(plan, snapshot);
+}
+
+void KeepUnboundBufferLayouts(ResourceSpecialization& current, const ResourceSpecialization& known,
+                              const ResourcePlan& plan, const ResourceSnapshot& snapshot) {
+	if (!MayShareModules(plan, snapshot)) return;
+	const auto count = std::min(current.buffers.size(), known.buffers.size());
+	for (size_t i = 0; i < count; i++) {
+		auto&       buffer = current.buffers[i];
+		const auto& layout = known.buffers[i];
+		if ((buffer.packed_stride & 0x3fffu) != 0u || (layout.packed_stride & 0x3fffu) == 0u ||
+		    !SameExceptLayout(layout, buffer) ||
+		    !LayoutIsUnused(current, plan, snapshot, i)) {
+			continue;
+		}
+		buffer = layout;
+	}
+}
+
 void ApplyResourceSpecialization(Program& program, const ResourceSpecialization& specialization) {
 	EXIT_IF(!program.resource_tracking_complete || program.shader_info_complete);
 	EXIT_IF(program.info.buffers.size() > specialization.buffers.size() ||

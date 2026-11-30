@@ -549,6 +549,13 @@ add_executable(slot_vector_tests EXCLUDE_FROM_ALL
 )
 target_include_directories(slot_vector_tests PRIVATE ${inc_headers})
 
+add_executable(pm4_compute_scanner_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/Pm4ComputeScannerTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/guest_gpu/pm4ComputeScanner.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/guest_gpu/csRegisters.cpp"
+)
+target_include_directories(pm4_compute_scanner_tests PRIVATE ${inc_headers})
+
 add_executable(common_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CommonTests.cpp")
 target_link_libraries(common_tests common kyty_test_gtest)
 
@@ -862,6 +869,7 @@ if(BUILD_TESTING)
 	add_test(NAME bit_array COMMAND $<TARGET_FILE:bit_array_tests>)
 	add_test(NAME lru_cache COMMAND $<TARGET_FILE:lru_cache_tests>)
 	add_test(NAME common COMMAND $<TARGET_FILE:common_tests>)
+	add_test(NAME pm4_compute_scanner COMMAND $<TARGET_FILE:pm4_compute_scanner_tests>)
 	add_test(NAME shader_vertex_metadata COMMAND $<TARGET_FILE:shader_vertex_metadata_tests>)
 	add_test(NAME resource_materialization COMMAND $<TARGET_FILE:resource_materialization_tests>)
 	add_test(NAME resource_tracking COMMAND $<TARGET_FILE:resource_tracking_tests>)
@@ -984,6 +992,7 @@ if(BUILD_TESTING)
 		bit_array_tests
 		lru_cache_tests
 		common_tests
+		pm4_compute_scanner_tests
 		shader_vertex_metadata_tests
 		resource_materialization_tests
 		resource_tracking_tests

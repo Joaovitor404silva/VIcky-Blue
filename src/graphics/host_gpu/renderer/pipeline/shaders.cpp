@@ -1,5 +1,6 @@
 #include "common/assert.h"
 #include "common/common.h"
+#include "common/debugCounters.h"
 #include "common/profiler.h"
 #include "gpu_blit_shaders/gpu_mesh_indirect_spv.h"
 #include "graphics/guest_gpu/gpu_defs.h"
@@ -76,28 +77,29 @@ static void AddLayoutBindings(std::vector<vk::DescriptorSetLayoutBinding>& descr
 	}
 }
 
-// Creates the pipeline. Fast: from the driver cache if it holds it, else unoptimized and outside
-// the cache, which the driver builds many times faster (Pipeline::unoptimized). Optimize: the
-// optimized build of such a pipeline, with the layouts it already has.
+// Creates the pipeline. Fast: the optimized one if its driver cache holds it, else an unoptimized
+// one, from or into its own cache (Pipeline::unoptimized). Optimize: the optimized build of such a
+// pipeline, with the layouts it already has.
 template <typename Info, typename Create>
 static vk::Result CreatePipelineHandle(PipelineCache::Pipeline& pipeline, Info info,
-                                       vk::PipelineCache driver_cache, PipelineBuild build,
+                                       const DriverCaches& driver_caches, PipelineBuild build,
                                        Create create) {
-	if (build != PipelineBuild::Fast) return create(driver_cache, info);
-	if (driver_cache != nullptr) {
+	if (build != PipelineBuild::Fast) return create(driver_caches.optimized, info);
+	if (driver_caches.optimized != nullptr) {
 		auto lookup = info;
 		lookup.flags |= vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired;
-		if (create(driver_cache, lookup) == vk::Result::eSuccess) return vk::Result::eSuccess;
+		const auto result = create(driver_caches.optimized, lookup);
+		if (result == vk::Result::eSuccess) return result;
 		pipeline.pipeline = nullptr;
 	}
 	info.flags |= vk::PipelineCreateFlagBits::eDisableOptimization;
 	pipeline.unoptimized = true;
-	return create(nullptr, info);
+	return create(driver_caches.fast, info);
 }
 
 // Creates the descriptor set layout and the pipeline layout that uses it.
-static void CreateLayouts(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
-                          std::span<const vk::DescriptorSetLayoutBinding> bindings) {
+static bool CreateLayouts(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
+                          std::span<const vk::DescriptorSetLayoutBinding> bindings, bool speculative = false) {
 	const auto& limits = graphics.GetPhysicalDeviceProperties().limits;
 	uint64_t descriptor_count = 0;
 	uint64_t storage_buffers = 0;
@@ -118,6 +120,7 @@ static void CreateLayouts(GraphicContext& graphics, PipelineCache::Pipeline& pip
 			if (stage_buffers[stage] > limits.maxPerStageDescriptorStorageBuffers ||
 			    stage_resources[stage] > limits.maxPerStageResources ||
 			    stage_samplers[stage] > limits.maxPerStageDescriptorSamplers) {
+				if (speculative) return false;
 				EXIT("native descriptor stage %u exceeds device limits: buffers=%" PRIu64
 				     "/%u resources=%" PRIu64 "/%u samplers=%" PRIu64 "/%u\n", stage, stage_buffers[stage],
 				     limits.maxPerStageDescriptorStorageBuffers, stage_resources[stage], limits.maxPerStageResources,
@@ -126,10 +129,12 @@ static void CreateLayouts(GraphicContext& graphics, PipelineCache::Pipeline& pip
 		}
 	}
 	if (storage_buffers > limits.maxDescriptorSetStorageBuffers) {
+		if (speculative) return false;
 		EXIT("native storage-buffer descriptors exceed device limit: %" PRIu64 "/%u\n",
 		     storage_buffers, limits.maxDescriptorSetStorageBuffers);
 	}
 	if (samplers > limits.maxDescriptorSetSamplers) {
+		if (speculative) return false;
 		EXIT("native sampler descriptors exceed device limit: %" PRIu64 "/%u\n",
 		     samplers, limits.maxDescriptorSetSamplers);
 	}
@@ -141,8 +146,11 @@ static void CreateLayouts(GraphicContext& graphics, PipelineCache::Pipeline& pip
 	                          : vk::DescriptorSetLayoutCreateFlags {};
 	create.bindingCount = static_cast<uint32_t>(bindings.size());
 	create.pBindings    = bindings.data();
-	EXIT_IF(graphics.device.createDescriptorSetLayout(
-	            &create, nullptr, &pipeline.descriptor_set_layout) != vk::Result::eSuccess);
+	if (graphics.device.createDescriptorSetLayout(
+	        &create, nullptr, &pipeline.descriptor_set_layout) != vk::Result::eSuccess) {
+		if (speculative) return false;
+		EXIT_IF(true);
+	}
 	const vk::PushConstantRange push_constants {pipeline.push_stages, 0,
 	                                            ShaderRecompiler::IR::NativePushConstantSize};
 	const std::array set_layouts {pipeline.descriptor_set_layout, graphics.image_heap_layout};
@@ -153,9 +161,16 @@ static void CreateLayouts(GraphicContext& graphics, PipelineCache::Pipeline& pip
 	pipeline_layout_info.pushConstantRangeCount = 1;
 	pipeline_layout_info.pPushConstantRanges    = &push_constants;
 
-	EXIT_NOT_IMPLEMENTED(graphics.device.createPipelineLayout(&pipeline_layout_info, nullptr,
-	                                                          &pipeline.pipeline_layout) !=
-	                     vk::Result::eSuccess);
+	if (graphics.device.createPipelineLayout(&pipeline_layout_info, nullptr,
+	                                         &pipeline.pipeline_layout) != vk::Result::eSuccess) {
+		if (speculative) {
+			graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
+			pipeline.descriptor_set_layout = nullptr;
+			return false;
+		}
+		EXIT_NOT_IMPLEMENTED(true);
+	}
+	return true;
 }
 
 // Formats with a narrower host variant drop the components the shader does not read.
@@ -219,7 +234,10 @@ static vk::Format InputFormat(uint8_t raw_format, uint32_t used_components) {
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const GraphicsPipelineKey&                 key,
                             const std::array<const ShaderModule*, 4>& stages,
-                            vk::PipelineCache driver_cache, PipelineBuild build) {
+                            const DriverCaches& driver_caches,
+                            PipelineBuild build) {
+	const Common::DebugCounters::ScopedBuilt built_counter(
+	    Common::DebugCounters::Built::Pipelines);
 	const auto& rendering     = key.rendering;
 	const auto& vertex_input  = key.vertex_input;
 	const auto& static_params = key.static_params;
@@ -460,7 +478,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	pipeline_info.layout              = pipeline.pipeline_layout;
 
 	const auto result = CreatePipelineHandle(
-	    pipeline, pipeline_info, driver_cache, build,
+	    pipeline, pipeline_info, driver_caches, build,
 	    [&](vk::PipelineCache cache, const vk::GraphicsPipelineCreateInfo& info) {
 		    return graphics.device.createGraphicsPipelines(cache, 1, &info, nullptr,
 		                                                   &pipeline.pipeline);
@@ -472,9 +490,11 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	graphics.device.destroyShaderModule(task_module, nullptr);
 }
 
-void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
-                            const ShaderModule& module, vk::PipelineCache driver_cache,
+bool CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
+                            const ShaderModule& module, const DriverCaches& driver_caches,
                             PipelineBuild build) {
+	const Common::DebugCounters::ScopedBuilt built_counter(
+	    Common::DebugCounters::Built::Pipelines, build != PipelineBuild::LayoutOnly);
 	vk::PipelineShaderStageCreateInfo                     comp_shader_stage_info {};
 	vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo comp_subgroup_size {};
 	comp_shader_stage_info.stage  = vk::ShaderStageFlagBits::eCompute;
@@ -491,7 +511,12 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	AddLayoutBindings(descriptor_bindings, module.info, vk::ShaderStageFlagBits::eCompute);
 	pipeline.uses_image_heap = module.info.info.uses_image_heap;
 	pipeline.push_stages     = vk::ShaderStageFlagBits::eCompute;
-	if (build != PipelineBuild::Optimize) CreateLayouts(graphics, pipeline, descriptor_bindings);
+	if (build == PipelineBuild::LayoutOnly) {
+		return CreateLayouts(graphics, pipeline, descriptor_bindings, true);
+	}
+	if (build != PipelineBuild::Optimize && build != PipelineBuild::Speculative) {
+		CreateLayouts(graphics, pipeline, descriptor_bindings);
+	}
 
 	vk::ComputePipelineCreateInfo info {};
 	if (module.info.info.uses_gds) {
@@ -500,13 +525,32 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	info.stage  = comp_shader_stage_info;
 	info.layout = pipeline.pipeline_layout;
 
+	// A speculative build is a first build too: its dispatch needs a usable pipeline soon.
+	auto create_build = build == PipelineBuild::Speculative ? PipelineBuild::Fast : build;
+	// The NVIDIA driver takes as long, and makes as much code, for a compute pipeline with the
+	// optimizations disabled: building it twice only doubles the work.
+	constexpr uint32_t NvidiaVendorId = 0x10de;
+	if (create_build == PipelineBuild::Fast &&
+	    graphics.GetPhysicalDeviceProperties().vendorID == NvidiaVendorId) {
+		create_build = PipelineBuild::Full;
+	}
 	const auto result = CreatePipelineHandle(
-	    pipeline, info, driver_cache, build,
+	    pipeline, info, driver_caches, create_build,
 	    [&](vk::PipelineCache cache, const vk::ComputePipelineCreateInfo& create) {
 		    return graphics.device.createComputePipelines(cache, 1, &create, nullptr,
 		                                                  &pipeline.pipeline);
 	    });
-	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+	if (result != vk::Result::eSuccess) {
+		if (build == PipelineBuild::Speculative) {
+			if (pipeline.pipeline != nullptr) {
+				graphics.device.destroyPipeline(pipeline.pipeline, nullptr);
+				pipeline.pipeline = nullptr;
+			}
+			return false;
+		}
+		EXIT_NOT_IMPLEMENTED(true);
+	}
+	return true;
 }
 
 } // namespace Libs::Graphics

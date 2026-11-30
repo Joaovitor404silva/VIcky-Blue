@@ -3,6 +3,7 @@
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/hostStats.h"
+#include "common/logging/log.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "imgui.h"
 #include "kernel/memory.h"
@@ -745,7 +746,36 @@ void DrawMemoryAndIo(const Snapshot& shown) {
 
 } // namespace
 
+// Logs a gap between presented guest flips long enough to look like a freeze, with the modules and
+// pipelines that any thread finished in it. They need not have caused the gap, and a build that is
+// still running is not counted. A freeze that never ends is not logged. O(1) per flip.
+static void LogFrameGap() {
+	const Common::DebugCounters::ScopedBuilt flip_counter(Common::DebugCounters::Built::Flips);
+	using Common::DebugCounters::Built;
+	constexpr auto                 MinGap = std::chrono::seconds(3);
+	static std::mutex              mutex;
+	static Clock::time_point       last {};
+	static std::array<uint64_t, 2> work {};
+	static uint64_t                flips = 0;
+	std::scoped_lock               lock(mutex);
+	const auto                     now = Clock::now();
+	const std::array<uint64_t, 2>  done {Common::DebugCounters::Get(Built::Modules),
+	                                     Common::DebugCounters::Get(Built::Pipelines)};
+	if (last != Clock::time_point {} && now - last >= MinGap) {
+		Log::WriteToConsoleAndLog(Fmt(
+		    "no guest flip for %lld ms before flip %llu: %llu shaders, %llu pipelines finished\n",
+		    static_cast<long long>(
+		        std::chrono::duration_cast<std::chrono::milliseconds>(now - last).count()),
+		    static_cast<unsigned long long>(flips), static_cast<unsigned long long>(done[0] - work[0]),
+		    static_cast<unsigned long long>(done[1] - work[1])));
+	}
+	last = now;
+	work = done;
+	flips++;
+}
+
 void PerformanceOverlayRecordFlip(uint32_t guest_width, uint32_t guest_height) noexcept {
+	LogFrameGap();
 	if (!Common::DebugCounters::Enabled()) {
 		return;
 	}

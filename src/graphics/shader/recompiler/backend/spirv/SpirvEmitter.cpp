@@ -57,7 +57,15 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 	                            "main", state.interface_variables);
 
 	auto words = state.builder.Build();
-	OutlineRepeatedRegions(words);
+	const size_t words_before_outlining = words.size();
+	if (SpirvOutliningEnabled()) OutlineRepeatedRegions(words);
+	if (const char* trace = std::getenv("KYTY_SPIRV_SIZE_TRACE"); trace != nullptr &&
+	    trace[0] == '1' && trace[1] == '\0') {
+		std::fprintf(stderr, "SPIR-V outlining: stage=%u shader=0x%016" PRIx64
+		                     " before_words=%zu after_words=%zu\n",
+		             static_cast<unsigned>(program.stage), program.shader_hash,
+		             words_before_outlining, words.size());
+	}
 	return words;
 }
 

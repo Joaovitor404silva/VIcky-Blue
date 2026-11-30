@@ -737,6 +737,16 @@ struct PipelineCacheTestAccess {
 
   static auto Compiled(const PipelineCache &cache) { return cache.m_compiled; }
 
+  static bool WaitForSpeculativeBuild(PipelineCache &cache, uint64_t module_id) {
+    const auto it = cache.m_speculative_compute_builds.find(module_id);
+    if (it == cache.m_speculative_compute_builds.end()) return false;
+    const auto build = it->second;
+    std::unique_lock lock(build->mutex);
+    if (!build->ready.wait_for(lock, std::chrono::seconds(30), [&] { return build->done; }))
+      return false;
+    return build->success;
+  }
+
   template <typename InputInfo>
   static const ShaderModule *GetProgram(PipelineCache &cache, const ShaderParams &params,
                                         InputInfo &input,
@@ -763,8 +773,8 @@ struct PipelineCacheTestAccess {
   // Gives the cache an empty driver cache saved to `path`.
   static void UseDriverCache(PipelineCache &cache, const std::filesystem::path &path) {
     const vk::PipelineCacheCreateInfo create{};
-    EXIT_IF(cache.m_driver_cache != nullptr ||
-            cache.m_graphics.device.createPipelineCache(&create, nullptr, &cache.m_driver_cache) !=
+    EXIT_IF(cache.m_driver_caches.optimized != nullptr ||
+            cache.m_graphics.device.createPipelineCache(&create, nullptr, &cache.m_driver_caches.optimized) !=
                 vk::Result::eSuccess);
     cache.m_driver_cache_path = path;
   }
@@ -52045,6 +52055,55 @@ void CheckComputeQueueModules(VulkanHarness &vulkan) {
   std::printf("[gpu]     %-32s ok\n", name);
 }
 
+void CheckSpeculativeComputePipelineReuse(VulkanHarness &vulkan) {
+  constexpr const char *name = "SpeculativeComputePipelineReuse";
+  const std::vector<u32> code{EncodeSopp(0x01)};
+  ShaderMapUserData(reinterpret_cast<uint64_t>(code.data()),
+      {.type = Prospero::ShaderBinaryType::kCs,
+       .code_size_bytes = static_cast<u32>(code.size() * sizeof(u32))});
+
+  HW::ComputeShaderInfo regs{};
+  regs.cs_regs.data_addr = reinterpret_cast<uint64_t>(code.data());
+  regs.cs_regs.num_thread_x = 1;
+  regs.cs_regs.num_thread_y = 1;
+  regs.cs_regs.num_thread_z = 1;
+  regs.cs_regs.wave_size = 64;
+
+  ScannedDispatch dispatch{};
+  dispatch.regs = regs;
+  dispatch.groups = {1, 1, 1};
+  dispatch.mode = Pm4::COMPUTE_DISPATCH_INITIATOR_CS_W32_EN_MASK
+      << Pm4::COMPUTE_DISPATCH_INITIATOR_CS_W32_EN_SHIFT;
+  dispatch.user_data_valid = 0xffffu;
+
+  PipelineCache cache(vulkan.RuntimeContext(), nullptr);
+  const auto *speculative = cache.PrecompileComputeProgram(dispatch, false);
+  Require(name, "speculative module", speculative != nullptr,
+          "a fully known direct dispatch was not precompiled");
+  Require(name, "speculative pipeline build",
+          PipelineCacheTestAccess::WaitForSpeculativeBuild(cache, speculative->id),
+          "the background compute pipeline build failed");
+  Require(name, "dispatch wave size", speculative->info.wave_size == 32,
+          "lookahead ignored the wave size encoded in the dispatch mode");
+
+  auto actual_regs = regs;
+  actual_regs.cs_regs.wave_size = Pm4::ComputeWaveSize(dispatch.mode);
+  auto input = MakeDirectComputeInputInfo(actual_regs.cs_regs, {1, 1, 1}, dispatch.mode, false);
+  const auto *actual = cache.GetComputeProgram(actual_regs, input);
+  Require(name, "module identity", actual != nullptr && actual->id == speculative->id,
+          "lookahead and live dispatch selected different compute modules");
+  auto &pipeline = cache.GetComputePipeline(input);
+  Require(name, "pipeline reuse", pipeline.pipeline != nullptr && !pipeline.unoptimized,
+          "the live dispatch rebuilt an unoptimized pipeline instead of reusing lookahead");
+  const auto compiled_before_repeat = PipelineCacheTestAccess::Compiled(cache);
+  Require(name, "cached program guard", cache.PrecompileComputeProgram(dispatch, false) == nullptr,
+          "lookahead revisited a program already owned by the live cache");
+  Require(name, "cached program stable",
+          PipelineCacheTestAccess::Compiled(cache) == compiled_before_repeat,
+          "lookahead recompiled a previously cached program");
+  std::printf("[gpu]     %-32s ok\n", name);
+}
+
 // With a shader store a restart compiles nothing and creates every pipeline before the first
 // lookup. A damaged record and everything after it are dropped; a stale store starts over.
 void CheckShaderStore(VulkanHarness &vulkan) {
@@ -59053,6 +59112,11 @@ int main(int argc, char **argv) {
     CheckStableProgramIds(vulkan);
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--compute-lookahead-only") == 0) {
+    VulkanHarness vulkan;
+    CheckSpeculativeComputePipelineReuse(vulkan);
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--shader-cache-only") == 0) {
     VulkanHarness vulkan;
     CheckShaderStore(vulkan);
@@ -60413,6 +60477,7 @@ int main(int argc, char **argv) {
   CheckTessellationWaveSizes(vulkan);
   CheckStableProgramIds(vulkan);
   CheckComputeQueueModules(vulkan);
+  CheckSpeculativeComputePipelineReuse(vulkan);
   CheckGraphicsPushDataModules(vulkan);
   CheckVertexFormatModules(vulkan);
   CheckShaderStore(vulkan);

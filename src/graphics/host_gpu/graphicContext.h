@@ -123,6 +123,8 @@ struct GraphicContext {
 	struct HeapUsage {
 		uint64_t usage        = 0; // Whole process, as reported by VK_EXT_memory_budget.
 		uint64_t budget       = 0;
+		uint64_t owned        = 0; // Blocks this emulator allocated; the rest of usage is the driver's.
+		uint64_t live         = 0; // Bytes in those blocks that hold resources.
 		uint32_t allocations  = 0;
 		bool     device_local = false;
 	};

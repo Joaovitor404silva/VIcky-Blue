@@ -1,6 +1,7 @@
 #include "graphics/shader/recompiler/backend/spirv/SpirvOutliner.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -32,6 +33,28 @@ struct ParsedInst {
 	uint32_t              result_id   = 0u;
 	std::vector<size_t>   id_word_indices; // Word indices (in `words`) that are SSA IDs
 };
+
+// Ops whose id operands are all plain values, so a constant among them can become a function
+// parameter. Anything else may need a constant there (a struct index of OpAccessChain, the scope of
+// a group or atomic op, an image offset), so its constants stay as they are.
+bool TakesOnlyValueOperands(spv::Op op) {
+	if (op >= spv::OpConvertFToU && op <= spv::OpBitcast) return true;     // conversions
+	if (op >= spv::OpSNegate && op <= spv::OpFMod) return true;            // arithmetic
+	if (op >= spv::OpIAddCarry && op <= spv::OpSMulExtended) return true;  // wide arithmetic
+	if (op >= spv::OpAny && op <= spv::OpFUnordGreaterThanEqual) return true; // relational
+	if (op >= spv::OpShiftRightLogical && op <= spv::OpBitCount) return true; // bit ops
+	switch (op) {
+		case spv::OpPhi:
+		case spv::OpSelect:
+		case spv::OpCompositeConstruct:
+		case spv::OpCompositeExtract:
+		case spv::OpCompositeInsert:
+		case spv::OpCopyObject:
+		case spv::OpExtInst:
+		case spv::OpStore: return true;
+		default: return false;
+	}
+}
 
 bool IsNonResultOp(spv::Op op) {
 	switch (op) {
@@ -499,6 +522,14 @@ uint64_t HashRegionKey(const std::vector<uint32_t>& key) {
 
 } // namespace
 
+bool SpirvOutliningEnabled() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_SPIRV_OUTLINE");
+		return text != nullptr && text[0] == '1' && text[1] == '\0';
+	}();
+	return enabled;
+}
+
 void OutlineRepeatedRegions(std::vector<uint32_t>& words, size_t min_module_words) {
 	if (words.size() < 5u || words[0] != kSpirvMagic || words.size() < min_module_words) {
 		return;
@@ -515,6 +546,8 @@ void OutlineRepeatedRegions(std::vector<uint32_t>& words, size_t min_module_word
 		std::unordered_set<uint32_t>                        module_ids;
 		std::unordered_set<uint32_t>                        func_storage_ptrs;
 		std::unordered_set<uint32_t>                        all_ptr_types;
+		std::unordered_set<uint32_t>                        grouped_decoration_targets;
+		std::unordered_map<uint32_t, uint32_t>              constant_types;
 		std::unordered_map<uint32_t, std::vector<uint32_t>> func_types_by_key;
 		std::unordered_map<uint32_t, uint32_t>              scalar_type_bits;
 		// Annotations section offsets [ann_start, ann_end)
@@ -560,6 +593,10 @@ void OutlineRepeatedRegions(std::vector<uint32_t>& words, size_t min_module_word
 						e.extra_words.assign(words.begin() + static_cast<ptrdiff_t>(off + 2u),
 						                     words.begin() + static_cast<ptrdiff_t>(off + wc));
 						decorations[words[off + 1u]].push_back(std::move(e));
+					} else if (op == spv::OpGroupDecorate && wc >= 3u) {
+						for (size_t i = 2u; i < wc; ++i) {
+							grouped_decoration_targets.insert(words[off + i]);
+						}
 					}
 				} else if (op == spv::OpExtInstImport || op == spv::OpString) {
 					module_ids.insert(words[off + 1u]);
@@ -595,6 +632,13 @@ void OutlineRepeatedRegions(std::vector<uint32_t>& words, size_t min_module_word
 					        ? words[off + 1u]
 					        : (op == spv::OpTypeForwardPointer ? words[off + 1u] : words[off + 2u]);
 					module_ids.insert(res_id);
+					if (op == spv::OpConstantTrue || op == spv::OpConstantFalse ||
+					    op == spv::OpConstant || op == spv::OpConstantComposite ||
+					    op == spv::OpConstantNull || op == spv::OpSpecConstantTrue ||
+					    op == spv::OpSpecConstantFalse || op == spv::OpSpecConstant ||
+					    op == spv::OpSpecConstantComposite || op == spv::OpSpecConstantOp) {
+						if (wc >= 3u) constant_types.emplace(res_id, words[off + 1u]);
+					}
 					if (op == spv::OpTypePointer && wc >= 4u &&
 					    words[off + 2u] == static_cast<uint32_t>(spv::StorageClassFunction)) {
 						func_storage_ptrs.insert(res_id);
@@ -849,6 +893,23 @@ void OutlineRepeatedRegions(std::vector<uint32_t>& words, size_t min_module_word
 			}
 			if (!sese_ok) continue;
 
+			// Constants an op needs as constants stay in place, in every instance.
+			std::unordered_set<uint32_t> pinned_constants;
+			const auto pin_constants = [&](const InstSlice& inst, const ParsedInst& parsed) {
+				if (TakesOnlyValueOperands(inst.op)) return;
+				for (const size_t widx: parsed.id_word_indices) {
+					if (constant_types.count(inst.words[widx]) != 0u) {
+						pinned_constants.insert(inst.words[widx]);
+					}
+				}
+			};
+			pin_constants(term_inst, H.parsed.back());
+			for (const size_t b: interior) {
+				for (size_t ii = 1u; ii < blocks[b].insts.size(); ++ii) {
+					pin_constants(blocks[b].insts[ii], blocks[b].parsed[ii]);
+				}
+			}
+
 			// Compute inputs & outputs
 			std::vector<uint32_t>        inputs;
 			std::unordered_set<uint32_t> input_set;
@@ -857,7 +918,11 @@ void OutlineRepeatedRegions(std::vector<uint32_t>& words, size_t min_module_word
 					sese_ok = false;
 					return;
 				}
-				if (module_ids.count(id) != 0u || region_defs.count(id) != 0u) return;
+				if ((module_ids.count(id) != 0u &&
+				     (constant_types.count(id) == 0u || pinned_constants.count(id) != 0u)) ||
+				    region_defs.count(id) != 0u) {
+					return;
+				}
 				if (id == H.label_id || id == blocks[mi].label_id) return;
 				if (label_to_block.count(id) != 0u) return;
 				if (func_storage_ptrs.count(id) != 0u) {
@@ -867,6 +932,16 @@ void OutlineRepeatedRegions(std::vector<uint32_t>& words, size_t min_module_word
 				// Passing a pointer needs the variable-pointers capability: keep those inline.
 				if (const auto dsit = def_site.find(id);
 				    dsit != def_site.end() && all_ptr_types.count(dsit->second.type_id) != 0u) {
+					sese_ok = false;
+					return;
+				}
+				if (const auto cit = constant_types.find(id);
+				    cit != constant_types.end() && all_ptr_types.count(cit->second) != 0u) {
+					sese_ok = false;
+					return;
+				}
+				if (constant_types.count(id) != 0u &&
+				    (decorations.count(id) != 0u || grouped_decoration_targets.count(id) != 0u)) {
 					sese_ok = false;
 					return;
 				}
@@ -940,7 +1015,7 @@ void OutlineRepeatedRegions(std::vector<uint32_t>& words, size_t min_module_word
 			std::unordered_map<uint32_t, uint32_t> norm_id;
 			uint32_t next_norm = 0x80000000u;
 			auto     get_norm  = [&](uint32_t id) -> uint32_t {
-                if (module_ids.count(id) != 0u) return id;
+				if (module_ids.count(id) != 0u && input_set.count(id) == 0u) return id;
                 auto [it, ins] = norm_id.emplace(id, next_norm);
                 if (ins) ++next_norm;
                 return it->second;
@@ -953,7 +1028,10 @@ void OutlineRepeatedRegions(std::vector<uint32_t>& words, size_t min_module_word
 			key.push_back(static_cast<uint32_t>(inputs.size()));
 			for (const uint32_t in_id: inputs) {
 				const auto dit = def_site.find(in_id);
-				key.push_back(dit != def_site.end() ? dit->second.type_id : 0u);
+				const auto cit = constant_types.find(in_id);
+				key.push_back(dit != def_site.end() ? dit->second.type_id
+				                : cit != constant_types.end() ? cit->second
+				                                              : 0u);
 			}
 			key.push_back(static_cast<uint32_t>(outputs.size()));
 			for (const uint32_t ot: output_types) key.push_back(ot);
@@ -1020,7 +1098,9 @@ void OutlineRepeatedRegions(std::vector<uint32_t>& words, size_t min_module_word
 						used[b] = true;
 					}
 				}
-				if (grp.size() >= 2u) groups.push_back(std::move(grp));
+				if (grp.size() >= 2u) {
+					groups.push_back(std::move(grp));
+				}
 			}
 		}
 		if (groups.empty()) break;
@@ -1028,7 +1108,8 @@ void OutlineRepeatedRegions(std::vector<uint32_t>& words, size_t min_module_word
 		std::sort(groups.begin(), groups.end(), [&](const auto& a, const auto& b) {
 			const size_t sa = (a.size() - 1u) * candidates[a[0]].region_words;
 			const size_t sb = (b.size() - 1u) * candidates[b[0]].region_words;
-			return sa > sb;
+			if (sa != sb) return sa > sb;
+			return candidates[a[0]].region_words > candidates[b[0]].region_words;
 		});
 
 		// Select non-overlapping instances
@@ -1108,7 +1189,10 @@ void OutlineRepeatedRegions(std::vector<uint32_t>& words, size_t min_module_word
 			std::vector<uint32_t> fn_sig {ret_type};
 			for (const uint32_t in_id: rep.inputs) {
 				const auto dit = def_site.find(in_id);
-				fn_sig.push_back(dit != def_site.end() ? dit->second.type_id : 0u);
+				const auto cit = constant_types.find(in_id);
+				fn_sig.push_back(dit != def_site.end() ? dit->second.type_id
+				                : cit != constant_types.end() ? cit->second
+				                                              : 0u);
 			}
 			uint32_t fn_type = 0u;
 			if (const auto known = function_types.find(fn_sig); known != function_types.end()) {
@@ -1129,8 +1213,12 @@ void OutlineRepeatedRegions(std::vector<uint32_t>& words, size_t min_module_word
 			for (const uint32_t in_id: rep.inputs) {
 				const uint32_t pid = next_id++;
 				const auto     dit = def_site.find(in_id);
+				const auto     cit = constant_types.find(in_id);
 				AppendInst(new_funcs, spv::OpFunctionParameter,
-				           {dit != def_site.end() ? dit->second.type_id : 0u, pid});
+				           {dit != def_site.end() ? dit->second.type_id
+				            : cit != constant_types.end() ? cit->second
+				                                          : 0u,
+				            pid});
 				clone_map[in_id] = pid;
 			}
 			const uint32_t fn_entry = next_id++;
@@ -1139,6 +1227,7 @@ void OutlineRepeatedRegions(std::vector<uint32_t>& words, size_t min_module_word
 			clone_map[blocks[rep.merge_block].label_id]  = fn_merge;
 
 			auto map_clone = [&](uint32_t id) {
+				if (const auto it = clone_map.find(id); it != clone_map.end()) return it->second;
 				if (module_ids.count(id) != 0u) return id;
 				auto [it, ins] = clone_map.emplace(id, 0u);
 				if (ins) it->second = next_id++;

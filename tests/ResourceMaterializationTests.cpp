@@ -139,6 +139,76 @@ Libs::Graphics::ShaderRecompiler::IR::Program MixedSamplerProgram() {
   return program;
 }
 
+// A module covers resources that differ from its own only in the layouts of unbound buffers.
+void TestUnboundBufferLayoutsShareModules() {
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  Program program;
+  program.stage = Libs::Graphics::ShaderType::Compute;
+  program.srt_plan_complete = true;
+  program.resource_tracking_complete = true;
+  auto &block = AddValueBlock(program);
+  DescriptorSource source;
+  source.dword_count = 4;
+  for (uint32_t i = 0; i < 4u; i++) {
+    source.dwords[i] = Value(&block.AppendNewInst(
+        ValueOpcode::GetUserData, {Value(static_cast<ScalarReg>(i))}));
+  }
+  program.descriptor_sources.push_back(source);
+  program.info.buffers.push_back({.source = 0, .read = true});
+
+  const std::array<uint32_t, 4> bound{0x2000u, 40u << 16u, 8u, 0u};
+  const std::array<uint32_t, 4> other{0x2000u, 48u << 16u, 8u, 0u};
+  const std::array<uint32_t, 4> unbound{0u, 0u, 0u, 0u};
+  // No records, but an address: metadata clears look at it, so it has to match.
+  const std::array<uint32_t, 4> empty{0x2000u, 0u, 0u, 0u};
+  const auto materialize = [](const ResourcePlan &plan, const auto &words,
+                              ResourceSnapshot &snapshot) {
+    ResourceSpecialization specialization;
+    Check(MaterializeResources(plan, {.user_data = words}, snapshot, specialization),
+          "direct buffer did not materialize");
+    return specialization;
+  };
+  ResourceSnapshot snapshot;
+  {
+    const auto plan = Extract(program);
+    const auto filled = materialize(plan, bound, snapshot);
+    const auto changed = materialize(plan, other, snapshot);
+    Check(!SpecializationCovers(filled, changed, plan, snapshot),
+          "a module covered a bound buffer of another layout");
+    const auto no_records = materialize(plan, empty, snapshot);
+    Check(!SpecializationCovers(filled, no_records, plan, snapshot),
+          "a module covered a buffer with an address");
+    auto null = materialize(plan, unbound, snapshot);
+    Check(null != filled && SpecializationCovers(filled, null, plan, snapshot),
+          "a module did not cover an unbound buffer");
+    auto images = filled;
+    images.images.emplace_back();
+    Check(!SpecializationCovers(images, null, plan, snapshot),
+          "a module covered other images");
+    KeepUnboundBufferLayouts(null, filled, plan, snapshot);
+    Check(null == filled, "an unbound buffer did not keep its layout");
+    KeepUnboundBufferLayouts(null, changed, plan, snapshot);
+    Check(null == filled, "an older layout replaced the latest one");
+    auto rebound = materialize(plan, bound, snapshot);
+    Check(SpecializationCovers(null, rebound, plan, snapshot),
+          "the kept layout did not cover the buffer bound again");
+    KeepUnboundBufferLayouts(rebound, changed, plan, snapshot);
+    Check(rebound == filled, "a bound buffer took another layout");
+  }
+  for (const bool formatted : {false, true}) {
+    program.info.buffers[0].formatted = formatted;
+    program.info.buffers[0].scalar = !formatted;
+    const auto plan = Extract(program);
+    const auto filled = materialize(plan, bound, snapshot);
+    auto null = materialize(plan, unbound, snapshot);
+    const auto before = null;
+    Check(!SpecializationCovers(filled, null, plan, snapshot),
+          "a module covered an unbound formatted or scalar buffer");
+    KeepUnboundBufferLayouts(null, filled, plan, snapshot);
+    Check(null == before, "a formatted or scalar buffer took a layout");
+  }
+}
+
 void TestWalkerLoadsBypassSpecializationReader() {
   using namespace Libs::Graphics::ShaderRecompiler::IR;
   const uint32_t dword = 0x12345678;
@@ -1599,6 +1669,7 @@ int main() {
   TestCyclicControlPredicatesRemainUnknown();
   TestBackEdgeReachesPhiPredecessor();
   TestEmptyScalarBufferSpecialization();
+  TestUnboundBufferLayoutsShareModules();
   TestMixedSamplerVariantsShareRuntimeDescriptor();
   TestIndirectStorageSwizzles();
   TestStorageFillSwizzle();

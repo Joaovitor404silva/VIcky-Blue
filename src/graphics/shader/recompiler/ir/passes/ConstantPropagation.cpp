@@ -4,15 +4,23 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <numeric>
 #include <optional>
 #include <span>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
 namespace {
+
+uint64_t TraceThreadId(bool enabled) {
+	return enabled ? std::hash<std::thread::id> {}(std::this_thread::get_id()) : 0u;
+}
 
 Value Arg(const Inst& inst, size_t index) {
 	return inst.Arg(index).Resolve();
@@ -1683,7 +1691,13 @@ int PredicatedActiveOperand(const Inst& inst) {
 
 bool EliminateGuardedSelects(const BlockList& blocks, FoldWorklist& worklist) {
 	if (blocks.empty()) return false;
+	const bool trace = std::getenv("KYTY_CONSTANT_PROPAGATION_TRACE") != nullptr;
+	const auto trace_start = std::chrono::steady_clock::now();
+	const auto trace_thread = TraceThreadId(trace);
+	if (trace) std::fprintf(stderr, "constant propagation: thread=%llu guarded-selects begin\n",
+	                        static_cast<unsigned long long>(trace_thread));
 	const DominanceInfo dom(blocks, true);
+	if (trace) std::fprintf(stderr, "constant propagation: guarded-selects dominance ready\n");
 
 	struct DemandState {
 		bool                  initialized = false;
@@ -1693,10 +1707,29 @@ bool EliminateGuardedSelects(const BlockList& blocks, FoldWorklist& worklist) {
 	for (const auto* block: blocks) inst_count += block->Instructions().size();
 	std::unordered_map<const Inst*, uint32_t> inst_ids;
 	inst_ids.reserve(inst_count);
+	auto   map_progress = trace_start;
+	size_t map_count    = 0;
 	for (const auto* block: blocks) {
-		for (const auto& inst: *block) inst_ids.emplace(&inst, static_cast<uint32_t>(inst_ids.size()));
+		for (const auto& inst: *block) {
+			inst_ids.emplace(&inst, static_cast<uint32_t>(inst_ids.size()));
+			++map_count;
+			if (trace) {
+				const auto now = std::chrono::steady_clock::now();
+				if (now - map_progress >= std::chrono::seconds(5)) {
+					std::fprintf(stderr, "constant propagation: guarded-selects map nodes=%zu total=%zu elapsed_ms=%lld\n",
+					             map_count, inst_count,
+					             static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(now - trace_start).count()));
+					map_progress = now;
+				}
+			}
+		}
 	}
+	if (trace) std::fprintf(stderr, "constant propagation: guarded-selects map ready nodes=%zu\n", map_count);
 	std::vector<DemandState> demands(inst_ids.size());
+	size_t merge_count = 0;
+	size_t merge_fact_comparisons = 0;
+	size_t filter_fact_visits = 0;
+	size_t max_demand_facts = 0;
 
 	const auto mark_unconstrained = [&](Value v) {
 		if (const auto* inst = v.Resolve().TryInstruction(); inst != nullptr) {
@@ -1720,6 +1753,7 @@ bool EliminateGuardedSelects(const BlockList& blocks, FoldWorklist& worklist) {
 	                                   std::vector<BoolFact>& out) {
 		out.clear();
 		for (const auto& fact: facts) {
+			if (trace) ++filter_fact_visits;
 			const auto* fact_inst = fact.value.TryInstruction();
 			if (fact_inst == nullptr || dom.Dominates(fact_inst, target)) out.push_back(fact);
 		}
@@ -1728,6 +1762,7 @@ bool EliminateGuardedSelects(const BlockList& blocks, FoldWorklist& worklist) {
 	                                         std::vector<BoolFact>& out) {
 		out.clear();
 		for (const auto& fact: facts) {
+			if (trace) ++filter_fact_visits;
 			const auto* fact_inst = fact.value.TryInstruction();
 			if (fact_inst == nullptr || dom.StrictlyDominatesBlock(fact_inst->Parent(), phi_block)) {
 				out.push_back(fact);
@@ -1735,16 +1770,24 @@ bool EliminateGuardedSelects(const BlockList& blocks, FoldWorklist& worklist) {
 		}
 	};
 	const auto merge_demand = [&](uint32_t target_id, std::span<const BoolFact> dom_facts) -> bool {
+		if (trace) ++merge_count;
 		auto& state = demands[target_id];
 		if (!state.initialized) {
 			state.initialized = true;
 			state.facts.assign(dom_facts.begin(), dom_facts.end());
+			if (trace) max_demand_facts = std::max(max_demand_facts, state.facts.size());
 			return true;
 		}
 		const size_t prev_size = state.facts.size();
 		std::erase_if(state.facts, [&](const BoolFact& existing) {
-			return std::ranges::find(dom_facts, existing) == dom_facts.end();
+			if (!trace) return std::ranges::find(dom_facts, existing) == dom_facts.end();
+			for (const auto& candidate: dom_facts) {
+				++merge_fact_comparisons;
+				if (candidate == existing) return false;
+			}
+			return true;
 		});
+		if (trace) max_demand_facts = std::max(max_demand_facts, state.facts.size());
 		return state.facts.size() != prev_size;
 	};
 
@@ -1788,6 +1831,8 @@ bool EliminateGuardedSelects(const BlockList& blocks, FoldWorklist& worklist) {
 	std::vector<BoolFact> false_facts;
 
 	bool converged = false;
+	if (trace) std::fprintf(stderr, "constant propagation: thread=%llu guarded-selects dataflow begin\n",
+	                        static_cast<unsigned long long>(trace_thread));
 	for (size_t iter = 0; iter < 12u; ++iter) {
 		bool any_next_dirty = false;
 		for (size_t bi = rpo.size(); bi-- > 0;) {
@@ -1891,7 +1936,15 @@ bool EliminateGuardedSelects(const BlockList& blocks, FoldWorklist& worklist) {
 		curr_dirty.swap(next_dirty);
 		std::fill(next_dirty.begin(), next_dirty.end(), 0u);
 	}
-	if (!converged) return false;
+	if (!converged) {
+		if (trace) std::fprintf(stderr, "constant propagation: guarded-selects dataflow did not converge elapsed_ms=%lld\n",
+		                        static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - trace_start).count()));
+		return false;
+	}
+	if (trace) std::fprintf(stderr, "constant propagation: thread=%llu guarded-selects dataflow ready merges=%zu merge_fact_comparisons=%zu filter_fact_visits=%zu max_demand_facts=%zu elapsed_ms=%lld\n",
+	                        static_cast<unsigned long long>(trace_thread), merge_count,
+	                        merge_fact_comparisons, filter_fact_visits, max_demand_facts,
+	                        static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - trace_start).count()));
 
 	bool       changed         = false;
 	const auto rewrite_operand = [&](Inst& user, size_t arg_index, std::span<const BoolFact> use_facts) {
@@ -1959,11 +2012,19 @@ bool EliminateGuardedSelects(const BlockList& blocks, FoldWorklist& worklist) {
 			}
 		}
 	}
+	if (trace) std::fprintf(stderr, "constant propagation: guarded-selects end changed=%d elapsed_ms=%lld\n",
+	                        changed ? 1 : 0,
+	                        static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - trace_start).count()));
 	return changed;
 }
 
 bool FoldOptimisticU32Ranges(const BlockList& blocks, FoldWorklist& worklist) {
 	if (blocks.empty()) return false;
+	const bool trace = std::getenv("KYTY_CONSTANT_PROPAGATION_TRACE") != nullptr;
+	const auto trace_start = std::chrono::steady_clock::now();
+	const auto trace_thread = TraceThreadId(trace);
+	if (trace) std::fprintf(stderr, "constant propagation: thread=%llu u32-ranges begin\n",
+	                        static_cast<unsigned long long>(trace_thread));
 	const DominanceInfo dom(blocks, false);
 	const auto&         rpo = dom.Rpo();
 
@@ -2039,14 +2100,42 @@ bool FoldOptimisticU32Ranges(const BlockList& blocks, FoldWorklist& worklist) {
 			}
 		}
 	}
-	if (!has_phi || !has_u32_cmp) return false;
+	if (!has_phi || !has_u32_cmp) {
+		if (trace) std::fprintf(stderr, "constant propagation: thread=%llu u32-ranges end skipped=no-targets elapsed_ms=%lld\n",
+		                        static_cast<unsigned long long>(trace_thread),
+		                        static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - trace_start).count()));
+		return false;
+	}
 
 	std::unordered_map<const Inst*, uint32_t> u32_id;
 	std::unordered_map<const Inst*, uint32_t> u1_id;
 	u32_id.reserve(u32_nodes.size());
 	u1_id.reserve(u1_nodes.size());
-	for (uint32_t i = 0; i < static_cast<uint32_t>(u32_nodes.size()); ++i) u32_id.emplace(u32_nodes[i], i);
-	for (uint32_t i = 0; i < static_cast<uint32_t>(u1_nodes.size()); ++i) u1_id.emplace(u1_nodes[i], i);
+	auto map_progress = trace_start;
+	for (uint32_t i = 0; i < static_cast<uint32_t>(u32_nodes.size()); ++i) {
+		u32_id.emplace(u32_nodes[i], i);
+		if (trace) {
+			const auto now = std::chrono::steady_clock::now();
+			if (now - map_progress >= std::chrono::seconds(5)) {
+				std::fprintf(stderr, "constant propagation: u32-ranges u32-map nodes=%u total=%zu elapsed_ms=%lld\n",
+				             i + 1u, u32_nodes.size(),
+				             static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(now - trace_start).count()));
+				map_progress = now;
+			}
+		}
+	}
+	for (uint32_t i = 0; i < static_cast<uint32_t>(u1_nodes.size()); ++i) {
+		u1_id.emplace(u1_nodes[i], i);
+		if (trace) {
+			const auto now = std::chrono::steady_clock::now();
+			if (now - map_progress >= std::chrono::seconds(5)) {
+				std::fprintf(stderr, "constant propagation: u32-ranges u1-map nodes=%u total=%zu elapsed_ms=%lld\n",
+				             i + 1u, u1_nodes.size(),
+				             static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(now - trace_start).count()));
+				map_progress = now;
+			}
+		}
+	}
 
 	struct ResolvedU32Arg {
 		int32_t  node     = -1;
@@ -2381,12 +2470,22 @@ bool FoldOptimisticU32Ranges(const BlockList& blocks, FoldWorklist& worklist) {
 		Replace(inst, Value(state == BoolState::True));
 		folded = true;
 	}
+	if (trace) std::fprintf(stderr, "constant propagation: thread=%llu u32-ranges end u32_nodes=%zu u1_nodes=%zu folded=%d elapsed_ms=%lld\n",
+	                        static_cast<unsigned long long>(trace_thread),
+	                        u32_nodes.size(), u1_nodes.size(), folded ? 1 : 0,
+	                        static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - trace_start).count()));
 	return folded;
 }
 
 bool PromoteFloatSelectAndPhi(const BlockList& blocks, FoldWorklist& worklist) {
+	const bool trace = std::getenv("KYTY_CONSTANT_PROPAGATION_TRACE") != nullptr;
+	const auto trace_start = std::chrono::steady_clock::now();
+	const auto trace_thread = TraceThreadId(trace);
+	if (trace) std::fprintf(stderr, "constant propagation: thread=%llu float-promote begin\n",
+	                        static_cast<unsigned long long>(trace_thread));
 	std::vector<Inst*>                        cands;
 	std::unordered_map<const Inst*, uint32_t> cand_id;
+	auto map_progress = trace_start;
 	for (auto* block: blocks) {
 		for (auto& inst: *block) {
 			const auto op = inst.GetOpcode();
@@ -2395,10 +2494,24 @@ bool PromoteFloatSelectAndPhi(const BlockList& blocks, FoldWorklist& worklist) {
 				const auto id = static_cast<uint32_t>(cands.size());
 				cands.push_back(&inst);
 				cand_id.emplace(&inst, id);
+				if (trace) {
+					const auto now = std::chrono::steady_clock::now();
+					if (now - map_progress >= std::chrono::seconds(5)) {
+						std::fprintf(stderr, "constant propagation: float-promote candidate-map nodes=%zu elapsed_ms=%lld\n",
+						             cands.size(),
+						             static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(now - trace_start).count()));
+						map_progress = now;
+					}
+				}
 			}
 		}
 	}
-	if (cands.empty()) return false;
+	if (cands.empty()) {
+		if (trace) std::fprintf(stderr, "constant propagation: thread=%llu float-promote end candidates=0 elapsed_ms=%lld\n",
+		                        static_cast<unsigned long long>(trace_thread),
+		                        static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - trace_start).count()));
+		return false;
+	}
 
 	const size_t         m = cands.size();
 	std::vector<uint8_t> float_only(m, 1u);
@@ -2599,6 +2712,10 @@ bool PromoteFloatSelectAndPhi(const BlockList& blocks, FoldWorklist& worklist) {
 		}
 		promoted = true;
 	}
+	if (trace) std::fprintf(stderr, "constant propagation: thread=%llu float-promote end candidates=%zu components=%zu promoted=%d elapsed_ms=%lld\n",
+	                        static_cast<unsigned long long>(trace_thread),
+	                        cands.size(), groups.size(), promoted ? 1 : 0,
+	                        static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - trace_start).count()));
 	return promoted;
 }
 

@@ -13,6 +13,7 @@ Only derived facts leave the machine: error messages, symbol ids, shader hashes 
 Paths are removed. The log itself is never uploaded.
 """
 import argparse
+import codecs
 import hashlib
 import json
 import os
@@ -57,8 +58,19 @@ class Problem:
             self.examples.append(example)
 
 
+def log_encoding(path):
+    """Windows PowerShell's Tee-Object and > write UTF-16, where no pattern would match as UTF-8."""
+    with open(path, "rb") as log:
+        start = log.read(3)
+    if start.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return "utf-16"
+    return "utf-8-sig"
+
+
 def parse(path):
     problems = OrderedDict()
+
+    gaps = []
 
     def get(sig, title, labels, summary):
         if sig not in problems:
@@ -69,7 +81,7 @@ def parse(path):
     in_error = False
     in_build = False
     details = {"resource tracking failed": set(), "resource specialization failed": set()}
-    with open(path, "r", encoding="utf-8", errors="replace") as log:
+    with open(path, "r", encoding=log_encoding(path), errors="replace") as log:
         for raw in log:
             line = raw.rstrip("\r\n")
 
@@ -149,6 +161,18 @@ def parse(path):
                     "shader could not be used.").add(shader)
                 continue
 
+            m = re.search(r"no guest flip for (\d+) ms before flip \d+: "
+                          r"(\d+) shaders, (\d+) pipelines finished", line)
+            if m:
+                get("frame-gap",
+                    "renderer: long gaps between frames",
+                    ["investigation"],
+                    "No guest flip was presented for three seconds or more. The examples are the "
+                    "longest gaps, with the shaders and pipelines that any thread finished in "
+                    "them, which need not be the cause.").add()
+                gaps.append(tuple(int(g) for g in m.groups()))
+                continue
+
             m = re.match(r"\s*Equeue wait timedout: (.+)", line)
             if m:
                 name = m.group(1).strip()
@@ -157,6 +181,9 @@ def parse(path):
                     ["investigation"],
                     "A guest thread waits for this event and never receives it.").add()
                 continue
+    if gaps:
+        problems["frame-gap"].examples = [
+            "%d ms, %d shaders, %d pipelines finished" % g for g in sorted(set(gaps), reverse=True)[:6]]
     for reason, found in details.items():
         p = problems.get("compute-skip:" + reason.replace(" ", "-"))
         if p and found:

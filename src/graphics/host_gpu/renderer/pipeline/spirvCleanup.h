@@ -7,9 +7,8 @@
 namespace Libs::Graphics {
 
 // Removes repeated instructions from a recompiled module with SPIRV-Tools' redundancy
-// elimination, before the host driver sees it. Off unless KYTY_SPIRV_CLEANUP is "local" (within
-// each block) or "global" (also across dominating blocks): it makes modules smaller but takes
-// CPU time itself, so compare pipeline build times with and without it.
+// elimination, before the host driver sees it. Global cleanup also finds redundancy across
+// dominating blocks; KYTY_SPIRV_CLEANUP=local or global enables it; off by default.
 enum class SpirvCleanup : uint32_t { Off, Local, Global };
 
 [[nodiscard]] SpirvCleanup SpirvCleanupMode();

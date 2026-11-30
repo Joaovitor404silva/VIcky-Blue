@@ -10,6 +10,7 @@
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
+#include "graphics/guest_gpu/pm4ComputeScanner.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/rectListShader.h"
@@ -23,6 +24,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <span>
 #include <string>
@@ -180,11 +182,28 @@ private:
 	std::jthread m_thread;
 };
 
-// Full: built optimized. Fast: taken from the driver cache, else built unoptimized
-// (Pipeline::unoptimized). Optimize: the optimized build of a Fast one, whose layouts it is given.
-enum class PipelineBuild { Full, Fast, Optimize };
+// The driver's caches. Drivers may leave the disable-optimization flag out of their cache key (the
+// NVIDIA driver does), so in one cache an optimized build would be given the unoptimized pipeline.
+// Neither is externally synchronized, so any thread may create pipelines with them without a lock.
+struct DriverCaches {
+	vk::PipelineCache optimized = nullptr;
+	vk::PipelineCache fast      = nullptr; // Unoptimized pipelines; null without fast builds.
+};
+
+// Full: built optimized. Fast: taken from a driver cache, else built unoptimized
+// (Pipeline::unoptimized).
+// Optimize: rebuild a Fast pipeline with its existing layouts.
+// LayoutOnly: create compute layouts without compiling. Speculative: compile using those layouts,
+// reporting failure so the real dispatch can fall back.
+enum class PipelineBuild { Full, Fast, Optimize, LayoutOnly, Speculative };
 
 // The owning renderer serializes access, including saves while the GPU is running.
+// The input info the render path builds for a direct dispatch of the compute registers cs with
+// these group counts (or thread counts, if mode asks for them).
+ShaderComputeInputInfo MakeDirectComputeInputInfo(const HW::CsStageRegisters& cs,
+                                                  std::array<uint32_t, 3> groups, uint32_t mode,
+                                                  bool async_compute);
+
 class PipelineCache {
 public:
 	// Without a shader store path nothing is kept across runs.
@@ -211,13 +230,23 @@ public:
 	// Reads the shaders and registers bound in `command` into the state's shader stages.
 	void GetGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state);
 	// Null skips the dispatch.
+	// Builds the module and queues its compute pipeline before the dispatch runs. It uses the state
+	// the command processor will have at that point; speculative failures never mark the program
+	// as skipped. Null when the stream state is incomplete or the module cannot be built.
+	const ShaderModule* PrecompileComputeProgram(const ScannedDispatch& dispatch, bool async_compute);
+	// Async compute (fast builds, unless KYTY_ASYNC_COMPUTE=0): false while the pipeline of
+	// `module` is built in the background, which this starts; the dispatch is skipped meanwhile,
+	// as a draw is while its graphics pipeline builds. True when GetComputePipeline can go on.
+	bool ComputePipelineReady(const ShaderModule& module);
 	const ShaderModule* GetComputeProgram(const HW::ComputeShaderInfo& regs,
 	                                      ShaderComputeInputInfo&      input_info);
 
+	// Without `required`, a pipeline still building is returned empty and its draw is skipped.
 	Pipeline& GetGraphicsPipeline(const CommandBuffer& command, const DrawRenderState& state,
 	                              const DrawTargets&        targets,
 	                              PipelineStaticParameters* live_static_params = nullptr,
-	                              uint32_t*                 live_color_count   = nullptr);
+	                              uint32_t*                 live_color_count   = nullptr,
+	                              bool required = false);
 	Pipeline& GetComputePipeline(const ShaderComputeInputInfo& input_info);
 
 private:
@@ -232,10 +261,15 @@ private:
 		bool                                         skip_dispatch = false;
 		// Set once a dispatch was skipped because the program no longer specialized.
 		bool                                         respecialization_reported = false;
+		bool                                         sharing_reported          = false;
 
 		[[nodiscard]] std::span<const uint32_t> FunctionCode() const;
+		// Gives unbound buffers the layouts of the latest modules of the same code that have one,
+		// before a module is compiled: O(modules * resources).
+		void KeepBufferLayouts();
 		bool RefreshCallSource(const ShaderRecompiler::IR::SrtRuntime& runtime);
-		// Returns the module matching the current resources, or null. `specialized` is false
+		// Returns the module matching the current resources exactly, else one that covers them
+		// (SpecializationCovers), else null: O(modules * resources). `specialized` is false
 		// when the resources no longer specialize at all (the guest rewrote a descriptor table).
 		template <bool HasCalls>
 		ShaderModule* FindModule(const ShaderRecompiler::IR::SrtRuntime& runtime,
@@ -260,6 +294,14 @@ private:
 	struct GraphicsPipelineKeyHash {
 		std::size_t operator()(const GraphicsPipelineKey& key) const;
 	};
+	struct AsyncGraphicsBuild {
+		std::mutex mutex;
+		std::condition_variable ready;
+		bool claimed = false; // By the worker, or by a draw that needs it.
+		bool done = false;
+		Pipeline pipeline;
+		std::shared_ptr<std::array<std::optional<ShaderModule>, 4>> modules;
+	};
 
 	using ModuleMap = std::unordered_map<uint64_t, const ShaderModule*>;
 
@@ -269,16 +311,26 @@ private:
 	// Modules compiled per stage.
 	std::array<uint32_t, static_cast<size_t>(ShaderType::TessellationEvaluation) + 1> m_compiled {};
 	ProgramKey                             m_lookup_key;
-	vk::PipelineCache             m_driver_cache = nullptr;
+	DriverCaches                  m_driver_caches;
+	// The size the driver gave for what each file holds; 0: unknown. Used where the caches are
+	// loaded and written, which never overlap.
+	size_t                        m_saved_optimized_size = 0;
+	size_t                        m_saved_fast_size      = 0;
 	std::filesystem::path         m_driver_cache_path;
+	std::filesystem::path         m_fast_driver_cache_path;
 	std::chrono::steady_clock::time_point m_next_driver_cache_save;
 	bool                          m_driver_cache_dirty = false;
 	std::unordered_map<GraphicsPipelineKey, Pipeline, GraphicsPipelineKeyHash> m_graphics_pipelines;
+	std::unordered_map<GraphicsPipelineKey, std::shared_ptr<AsyncGraphicsBuild>, GraphicsPipelineKeyHash>
+	    m_async_graphics_builds;
 	std::unordered_map<uint64_t, Pipeline>                                     m_compute_pipelines;
 	std::unordered_map<uint64_t, ShaderTessellationInputInfo>                  m_tess_layouts;
 	// KYTY_PIPELINE_FAST_BUILD=0 turns it off: a pipeline no cache holds is built unoptimized
 	// first and optimized on a worker.
 	bool                                           m_fast_build = true;
+	bool                                           m_async_compute = false;
+	// Set while PrecompileComputeProgram builds: failures leave no trace in m_program_cache.
+	bool                                           m_speculative = false;
 	// Optimized builds finished, for PromoteOptimized; after `stopping` a build destroys its own.
 	struct OptimizedBuilds {
 		std::mutex                                     mutex;
@@ -290,6 +342,15 @@ private:
 		Pipeline                       layouts;
 		std::function<void(Pipeline&)> build;
 	};
+	struct SpeculativeComputeBuild {
+		std::mutex              mutex;
+		std::condition_variable ready;
+		bool                    claimed = false; // By the worker, or by a dispatch that needs it.
+		bool                    done = false;
+		bool                    success = false;
+		bool                    unoptimized = false;
+		vk::Pipeline            pipeline = nullptr;
+	};
 	// Background optimizer workers: all but two hardware threads (the render and guest threads
 	// keep theirs), 2 to 12; KYTY_PIPELINE_OPT_THREADS overrides.
 	uint32_t                                       m_optimizer_threads = 2;
@@ -297,6 +358,8 @@ private:
 	std::shared_ptr<OptimizedBuilds>               m_optimized;
 	std::unique_ptr<Common::AsyncJobs<bool>>       m_optimizer;
 	std::deque<PendingOptimization>                m_pending_optimizations;
+	std::unordered_map<uint64_t, std::shared_ptr<SpeculativeComputeBuild>>
+	                                               m_speculative_compute_builds;
 	std::chrono::steady_clock::time_point          m_last_cold_build {};
 	// Optimized builds queued (waiting or in-flight) and not promoted yet.
 	uint32_t                                       m_optimizing           = 0;
@@ -334,13 +397,18 @@ private:
 	// Puts finished optimized builds in place of their unoptimized pipelines.
 	[[nodiscard]] PipelineBuild FirstBuild() const;
 	void PromoteOptimized();
+	void PromoteGraphicsBuilds();
 	// An unoptimized `pipeline`: `build` makes its optimized build on a worker, into a copy that
 	// has its layouts.
 	void QueueOptimized(Pipeline& pipeline, std::function<void(Pipeline&)> build);
 	void InitializeDriverCache();
+	vk::PipelineCache LoadDriverCache(const std::filesystem::path& path, size_t& saved_size) const;
 	// Marks the driver cache changed and, once per interval, has the store thread write it.
 	void CheckpointDriverCache();
-	void WriteDriverCache() const;
+	// Writes the driver caches that changed size since they were loaded or written.
+	void WriteDriverCaches();
+	void WriteDriverCache(vk::PipelineCache cache, const std::filesystem::path& path,
+	                      size_t& saved_size) const;
 
 	// pipelineSerialization.cpp
 	void WarmUp(const std::filesystem::path& path);
@@ -359,11 +427,58 @@ private:
 	// Compiles every module the recipes describe into the program cache and the store, and loads
 	// their pipeline keys and tessellation layouts.
 	void RebuildFromRecipes(std::span<const std::vector<uint8_t>> recipes);
+	struct Recipe;
+	struct RecipeBuilt;
+	struct RecipeWarmup;
+	// Decodes module recipes (one per module id, in first-use order) and tessellation layouts.
+	// Graphics pipeline keys go into `graphics_keys` when given, else into m_graphics_pipelines.
+	std::vector<Recipe> ParseRecipes(std::span<const std::vector<uint8_t>> records,
+	                                 uint64_t trace_hash, size_t& skipped,
+	                                 std::vector<GraphicsPipelineKey>* graphics_keys);
+	// Thread safe; empty when the recipe no longer translates or specializes.
+	static std::optional<RecipeBuilt> BuildRecipe(const GraphicContext& graphics,
+	                                              const Recipe& recipe, uint64_t trace_hash);
+	// Puts a built module into the program cache and the store. False, keeping nothing, when the
+	// program already has a module of that id; the caller then owns its handle.
+	bool AdoptRecipeModule(const ProgramKey& key, RecipeBuilt built);
+	// A compute pipeline built with `module`, unless the cache has one.
+	void AdoptRecipeCompute(uint64_t id, Pipeline pipeline, const ShaderModule& module);
+	void DestroyLayouts(const Pipeline& pipeline);
+	// Rebuilds `recipes`, then `graphics` pipelines as their stages are built (from `recipes` or
+	// `loaded`), on background threads while the title runs. m_recipe_warmup is null otherwise.
+	void StartRecipeWarmup(std::vector<Recipe> recipes, std::vector<GraphicsPipelineKey> graphics,
+	                       const ModuleMap& loaded, size_t skipped);
+	// Takes the finished background modules (of `only`, if given) and pipelines. Only where no
+	// module pointer into those programs is in use: adopting may grow a program's module list.
+	// Ends the rebuild once everything is taken.
+	void AdoptRecipeWarmup(const ProgramKey* only = nullptr);
+	// Before a lookup of `key`: builds its recipes not started yet, waits for those building, and
+	// takes them. A speculative lookup only takes finished ones; false when some are not.
+	bool AwaitRecipes(const ProgramKey& key);
+	// True when the rebuild delivers graphics pipeline `key` by itself; otherwise the caller
+	// builds it, and the rebuild leaves it.
+	bool ClaimRecipeGraphics(const GraphicsPipelineKey& key);
+	// Where the background rebuild is with the recipe of module `module_id`, for logs.
+	const char* RecipeState(uint64_t module_id) const;
+	// Moves the recipes of `key` to the front of the background rebuild. Never waits; true when
+	// none of them is still to be built.
+	bool QueueRecipes(const ProgramKey& key);
+	// Builds the pipeline of `module` on the optimizer pool, with the layouts `pipeline` has.
+	void StartComputeBuild(const Pipeline& pipeline, const ShaderModule& module, bool log_slow);
+	// Joins the workers and destroys what was never adopted.
+	void StopRecipeWarmup();
+	// Marks the store as holding every recipe.
+	void StoreComplete();
+	bool m_store_complete = false;
+	// Modules a rebuild made that the run already had; queued builds may use them until the end.
+	std::vector<vk::ShaderModule> m_recipe_orphans;
+	std::shared_ptr<RecipeWarmup> m_recipe_warmup;
 	// Every module by id, with id 0 naming an absent stage.
 	[[nodiscard]] ModuleMap MapModules() const;
 	// False when a stage id of the key is not in `modules`.
 	bool CreateGraphicsPipeline(Pipeline& pipeline, const GraphicsPipelineKey& key,
-	                            const ModuleMap& modules);
+	                            const ModuleMap& modules,
+	                            PipelineBuild build = PipelineBuild::Full);
 };
 
 // Names the caches of a title that has no id (a dump without sce_sys/param.json). Without a
@@ -383,10 +498,10 @@ vk::BlendOp     VulkanBlendOp(uint32_t op);
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const GraphicsPipelineKey&                 key,
                             const std::array<const ShaderModule*, 4>& stages,
-                            vk::PipelineCache                          driver_cache,
+                            const DriverCaches& driver_caches,
                             PipelineBuild                              build = PipelineBuild::Full);
-void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
-                            const ShaderModule& module, vk::PipelineCache driver_cache,
+bool CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
+                            const ShaderModule& module, const DriverCaches& driver_caches,
                             PipelineBuild build = PipelineBuild::Full);
 
 } // namespace Libs::Graphics

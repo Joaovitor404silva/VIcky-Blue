@@ -1082,6 +1082,17 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		}
 	}
 
+	// A draw whose pipeline is still building is skipped (TEMPORARY WORKAROUND), so the lookup comes
+	// before anything below tracks the draw's writes.
+	PipelineStaticParameters live_static_params {};
+	uint32_t                 live_color_count = 0;
+	const auto               depth_format     = m_targets.depth.desc.view_info.format;
+	auto*                    found_pipeline   = &m_context.GetPipelineCache().GetGraphicsPipeline(
+        buffer, state, m_targets, &live_static_params, &live_color_count);
+	if (found_pipeline->pipeline == nullptr) {
+		return;
+	}
+
 	// Mesh shaders read the original guest indices in whole DWORDs by device address. Their buffer
 	// exists before the descriptors bind, so creating it merges no buffer this draw binds.
 	uint64_t index_begin = 0;
@@ -1124,10 +1135,13 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		args_buffer = m_context.GetBufferCache().ObtainBuffer(emit.indirect.address, size, false);
 		EXIT_IF((args_buffer.second & 3u) != 0);
 	}
-	PipelineStaticParameters live_static_params {};
-	uint32_t                 live_color_count = 0;
-	auto&                    pipeline = m_context.GetPipelineCache().GetGraphicsPipeline(
-        buffer, state, m_targets, &live_static_params, &live_color_count);
+	// Binding can move a stencil target to its combined depth image, whose format is in the key.
+	// The bindings' writes are tracked by now, so this draw cannot be skipped any more.
+	if (m_targets.depth.desc.view_info.format != depth_format) {
+		found_pipeline = &m_context.GetPipelineCache().GetGraphicsPipeline(
+		    buffer, state, m_targets, &live_static_params, &live_color_count, /*required=*/true);
+	}
+	auto& pipeline = *found_pipeline;
 	vk::ImageAspectFlags feedback_aspects;
 	const auto rendering = AcquireRenderTargets(buffer, m_targets.colors, m_targets.color_count,
 	                                            m_targets.depth, feedback_aspects, stages);

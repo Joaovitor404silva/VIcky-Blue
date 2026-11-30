@@ -96,6 +96,22 @@ void                 MergeRuntimeLayoutState(ResourcePlan& plan, const ResourceP
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
                           ResourceSnapshot& snapshot, ResourceSpecialization& specialization);
 
+// Whether a module specialized as `module` gives the same results for the resources in `snapshot`,
+// specialized as `current`: they differ at most in the layouts of unbound buffers. An unbound
+// buffer (base address 0) binds no memory and has a run-time size of 0, so whatever its layout,
+// raw reads give zero and writes and atomics do nothing. Formatted buffers (an out-of-bounds read
+// can give ones), scalar ones (their reads fold) and GPU-selected tables have to match.
+// Only compute and pixel shaders share, and not a dispatch that could be consumed as a metadata
+// clear: that check reads has_bitwise_xor, which folding an unbound buffer's reads can change.
+// O(resources).
+bool SpecializationCovers(const ResourceSpecialization& module,
+                          const ResourceSpecialization& current, const ResourcePlan& plan,
+                          const ResourceSnapshot& snapshot);
+// Gives those unbound buffers the layouts they have in `known` where it has one, so that a module
+// compiled next also covers them bound again. O(buffers).
+void KeepUnboundBufferLayouts(ResourceSpecialization& current, const ResourceSpecialization& known,
+                              const ResourcePlan& plan, const ResourceSnapshot& snapshot);
+
 // Applies an already-derived specialization to native IR before layout and emission.
 void ApplyResourceSpecialization(Program& program, const ResourceSpecialization& specialization);
 // Rewrites any indirect root mapping offsets to their fixed flattened-SRT directory slots.
