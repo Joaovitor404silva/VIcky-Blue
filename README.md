@@ -125,6 +125,14 @@ Known state:
     background, and a dispatch that cannot be skipped still waits for its own.
     The store is now decoded on all warm-up threads: loading a 344 MB store took about 11 s
     instead of 42 s (not a controlled comparison).
+- Graphics memory outside the emulator's own allocations no longer keeps growing in the intro.
+  Descriptor sets with thousands of descriptors now have their own pools, and each set is reused
+  once the GPU has finished with it. In two runs with and two without the change, it rose by 0 and
+  42 MiB instead of 1,231 and 729 MiB over the same number of memory log lines. The intro can still
+  run out of system memory on the 32 GB test PC: a low-memory guard ended both runs without the
+  change and one of the two with it. The other one played for 300 s. Its cost in speed is not
+  measured well enough yet
+  ([#25](https://github.com/wololo-wololo/VIcky-Blue/issues/25)).
 - Objects no longer pop in and out in the intro and the cell. Deleting an unknown voice port used to
   succeed; the title treats that success as a reason to keep only a random half, quarter or eighth
   of its scene list each frame. Fixed for

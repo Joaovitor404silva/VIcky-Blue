@@ -2687,9 +2687,13 @@ public:
       HW::Shader shaders{};
       scheduler.Begin(registers, user_config, shaders);
 
+      std::array<vk::WriteDescriptorSet, 3> writes{};
+      for (uint32_t i = 0; i < writes.size(); i++) {
+        writes[i].descriptorType = bindings[i].descriptorType;
+        writes[i].descriptorCount = bindings[i].descriptorCount;
+      }
       const auto commit = [&] {
-        const auto set = context.GetDescriptorHeap().Commit(
-            layout, static_cast<uint32_t>(bindings.size()) * 16u);
+        const auto set = context.GetDescriptorHeap().Commit(layout, writes);
         Require("DescriptorHeapLargeSet", "allocation", set != nullptr,
                 "ordinary descriptor heap could not allocate an oversized sampler set");
         scheduler.Current().Handle().bindDescriptorSets(
@@ -2709,6 +2713,260 @@ public:
     m_device.destroyPipelineLayout(pipeline_layout, nullptr);
     m_device.destroyDescriptorSetLayout(layout, nullptr);
     std::printf("[host]    %-32s ok\n", "DescriptorHeapLargeSet");
+  }
+
+  // Whether the device can make compute pipelines with these storage and uniform buffer bindings.
+  bool SupportsComputeBindings(std::span<const vk::DescriptorSetLayoutBinding> bindings) {
+    vk::DescriptorSetLayoutCreateInfo create{};
+    create.bindingCount = static_cast<uint32_t>(bindings.size());
+    create.pBindings = bindings.data();
+    vk::DescriptorSetLayoutSupport support{};
+    m_device.getDescriptorSetLayoutSupport(&create, &support);
+    uint32_t storage = 0;
+    uint32_t uniform = 0;
+    for (const auto &binding : bindings) {
+      (binding.descriptorType == vk::DescriptorType::eUniformBuffer ? uniform : storage) +=
+          binding.descriptorCount;
+    }
+    const auto limits = m_physical_device.getProperties().limits;
+    return support.supported && storage <= limits.maxPerStageDescriptorStorageBuffers &&
+           storage <= limits.maxDescriptorSetStorageBuffers &&
+           uniform <= limits.maxPerStageDescriptorUniformBuffers &&
+           uniform <= limits.maxDescriptorSetUniformBuffers &&
+           storage + uniform <= limits.maxPerStageResources;
+  }
+
+  // Large sets: never reused before the GPU has finished with them, reused afterwards, only for
+  // the same layout, and never from the shared pools.
+  void CheckDescriptorHeapSetReuse() {
+    const char *name = "DescriptorHeapSetReuse";
+    EnsureRuntimeContext();
+    constexpr uint32_t large_count = 4096;
+    const auto make_binding = [](uint32_t index, uint32_t count) {
+      return vk::DescriptorSetLayoutBinding{index, vk::DescriptorType::eStorageBuffer, count,
+                                            vk::ShaderStageFlagBits::eCompute};
+    };
+    // Vulkan may give equal layouts the same handle, so the second one has another binding number.
+    const std::array bindings{make_binding(0, large_count), make_binding(1, large_count),
+                              make_binding(0, large_count - 1)};
+    for (const auto &binding : bindings) {
+      if (!SupportsComputeBindings(std::span(&binding, 1))) {
+        std::printf("[host]    %-32s skipped: no device support for such large sets\n", name);
+        return;
+      }
+    }
+    const auto make_layout = [&](const vk::DescriptorSetLayoutBinding &binding) {
+      vk::DescriptorSetLayoutCreateInfo create{};
+      create.bindingCount = 1;
+      create.pBindings = &binding;
+      vk::DescriptorSetLayout layout = nullptr;
+      RequireVk(name, "layout", m_device.createDescriptorSetLayout(&create, nullptr, &layout),
+                "vkCreateDescriptorSetLayout");
+      return layout;
+    };
+    const std::array layouts{make_layout(bindings[0]), make_layout(bindings[1]),
+                             make_layout(bindings[2])};
+    {
+      RenderContext context(m_runtime_context);
+      auto &scheduler = context.GetCommandScheduler();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      scheduler.Begin(registers, user_config, shaders);
+      auto &heap = context.GetDescriptorHeap();
+      const auto commit = [&](size_t layout) {
+        vk::WriteDescriptorSet write{};
+        write.dstBinding = bindings[layout].binding;
+        write.descriptorType = bindings[layout].descriptorType;
+        write.descriptorCount = bindings[layout].descriptorCount;
+        const auto set = heap.Commit(layouts[layout], std::span(&write, 1));
+        Require(name, "allocation", set != nullptr, "no descriptor set");
+        return set;
+      };
+
+      const auto pools = heap.PoolCount();
+      const std::array first{commit(0), commit(0), commit(0)};
+      Require(name, "busy sets", first[0] != first[1] && first[0] != first[2] && first[1] != first[2],
+              "a set was given out twice in one tick");
+      Require(name, "own pools", heap.PoolCount() == pools + 3, "large sets did not get their own pools");
+      scheduler.Finish();
+      const auto other = commit(1);
+      Require(name, "other layout", other != first[0] && other != first[1] && other != first[2] &&
+                                        heap.PoolCount() == pools + 4,
+              "a set was reused for another layout");
+      // The oldest use first, and a fourth set only when all three are busy.
+      Require(name, "reuse", commit(0) == first[0] && commit(0) == first[1] && commit(0) == first[2],
+              "finished sets were not reused, oldest first");
+      Require(name, "reuse adds no pool", heap.PoolCount() == pools + 4, "reuse made a pool");
+      const auto fourth = commit(0);
+      Require(name, "busy again",
+              fourth != first[0] && fourth != first[1] && fourth != first[2] && heap.PoolCount() == pools + 5,
+              "a set was reused while the tick of its last use was not finished");
+      const auto before = heap.PoolCount();
+      const auto smaller = commit(2);
+      Require(name, "small set", smaller != commit(2) && heap.PoolCount() == before,
+              "a smaller set did not come from the shared pool");
+      for (uint32_t i = 0; i < 100; i++) {
+        scheduler.Finish();
+        (void)commit(0);
+      }
+      Require(name, "bounded", heap.PoolCount() == before, "pools grew although sets were free");
+    }
+    for (const auto layout : layouts) {
+      m_device.destroyDescriptorSetLayout(layout, nullptr);
+    }
+    std::printf("[host]    %-32s ok\n", name);
+  }
+
+  // A large set with several bindings is not reused while a submission that uses it is blocked.
+  // After that, it is rewritten and used again, and every dispatch uses its own descriptors.
+  void CheckDescriptorHeapLargeSetRewrite() {
+    const char *name = "DescriptorHeapLargeSetRewrite";
+    EnsureRuntimeContext();
+    constexpr uint32_t words = 2048;
+    constexpr uint32_t records = 1024; // Record 0 holds the count.
+    constexpr auto compute = vk::ShaderStageFlagBits::eCompute;
+    constexpr auto storage = vk::DescriptorType::eStorageBuffer;
+    // The shader uses the first two bindings. The others make the set large and add a second type.
+    const std::array<vk::DescriptorSetLayoutBinding, 4> bindings{{
+        {0, storage, 1, compute},
+        {1, storage, 1, compute},
+        {2, storage, 4096, compute},
+        {3, vk::DescriptorType::eUniformBuffer, 2, compute},
+    }};
+    if (!SupportsComputeBindings(bindings)) {
+      std::printf("[host]    %-32s skipped: no device support for such large sets\n", name);
+      return;
+    }
+    vk::DescriptorSetLayoutCreateInfo descriptors{};
+    descriptors.bindingCount = static_cast<uint32_t>(bindings.size());
+    descriptors.pBindings = bindings.data();
+    vk::DescriptorSetLayout descriptor_layout = nullptr;
+    RequireVk(name, "descriptors",
+              m_device.createDescriptorSetLayout(&descriptors, nullptr, &descriptor_layout),
+              "vkCreateDescriptorSetLayout");
+    vk::PipelineLayoutCreateInfo layout_info{};
+    layout_info.setLayoutCount = 1;
+    layout_info.pSetLayouts = &descriptor_layout;
+    vk::PipelineLayout layout = nullptr;
+    RequireVk(name, "layout", m_device.createPipelineLayout(&layout_info, nullptr, &layout),
+              "vkCreatePipelineLayout");
+    const auto module = CompileSPV(FAULT_BUFFER_PROCESS_SPV, m_device);
+    vk::ComputePipelineCreateInfo pipeline_info{};
+    pipeline_info.stage.stage = compute;
+    pipeline_info.stage.module = module;
+    pipeline_info.stage.pName = "main";
+    pipeline_info.layout = layout;
+    vk::Pipeline pipeline = nullptr;
+    RequireVk(name, "pipeline",
+              m_device.createComputePipelines(nullptr, 1, &pipeline_info, nullptr, &pipeline),
+              "vkCreateComputePipelines");
+    m_device.destroyShaderModule(module, nullptr);
+
+    vk::SemaphoreTypeCreateInfo timeline_type{};
+    timeline_type.semaphoreType = vk::SemaphoreType::eTimeline;
+    vk::SemaphoreCreateInfo gate_info{};
+    gate_info.pNext = &timeline_type;
+    vk::Semaphore gate = nullptr;
+    RequireVk(name, "gate", m_device.createSemaphore(&gate_info, nullptr, &gate),
+              "vkCreateSemaphore");
+
+    auto uniform = CreateHostBuffer(name, 16, vk::BufferUsageFlagBits::eUniformBuffer, {});
+    constexpr std::array<uint32_t, 3> pages{5, 77, 4099};
+    std::array<Buffer, pages.size()> inputs{};
+    std::array<Buffer, pages.size()> outputs{};
+    for (size_t i = 0; i < pages.size(); i++) {
+      std::vector<u32> bits(words, 0);
+      bits[pages[i] / 32] = 1u << (pages[i] % 32);
+      inputs[i] = CreateStorageBuffer(name, bits, words);
+      outputs[i] = CreateStorageBuffer(name, {}, records * 2);
+    }
+    {
+      RenderContext context(m_runtime_context);
+      auto &scheduler = context.GetCommandScheduler();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      scheduler.Begin(registers, user_config, shaders);
+      auto &heap = context.GetDescriptorHeap();
+      const auto pools = heap.PoolCount();
+      std::array<vk::WriteDescriptorSet, 4> writes{};
+      for (uint32_t i = 0; i < writes.size(); i++) {
+        writes[i].dstBinding = bindings[i].binding;
+        writes[i].descriptorCount = bindings[i].descriptorCount;
+        writes[i].descriptorType = bindings[i].descriptorType;
+      }
+      const auto release = [&] {
+        vk::SemaphoreSignalInfo signal{};
+        signal.semaphore = gate;
+        signal.value = 1;
+        RequireVk(name, "signal", m_device.signalSemaphore(&signal), "vkSignalSemaphore");
+      };
+      const auto dispatch = [&](size_t index, vk::DescriptorSet set) {
+        const vk::DescriptorBufferInfo input{inputs[index].buffer, 0, inputs[index].size};
+        const vk::DescriptorBufferInfo output{outputs[index].buffer, 0, outputs[index].size};
+        const std::vector<vk::DescriptorBufferInfo> rest(bindings[2].descriptorCount, output);
+        const std::vector<vk::DescriptorBufferInfo> uniforms(
+            bindings[3].descriptorCount,
+            vk::DescriptorBufferInfo{uniform.buffer, 0, uniform.size});
+        const std::array<const vk::DescriptorBufferInfo *, 4> infos{&input, &output, rest.data(),
+                                                                    uniforms.data()};
+        for (uint32_t i = 0; i < writes.size(); i++) {
+          writes[i].dstSet = set;
+          writes[i].pBufferInfo = infos[i];
+        }
+        m_device.updateDescriptorSets(static_cast<uint32_t>(writes.size()), writes.data(), 0,
+                                      nullptr);
+        const auto cmd = scheduler.Current().Handle();
+        cmd.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
+        cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, layout, 0, 1, &set, 0, nullptr);
+        cmd.dispatch(words / 4 / 64, 1, 1);
+        vk::MemoryBarrier barrier{};
+        barrier.srcAccessMask = vk::AccessFlagBits::eShaderWrite;
+        barrier.dstAccessMask = vk::AccessFlagBits::eHostRead;
+        cmd.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
+                            vk::PipelineStageFlagBits::eHost, {}, 1, &barrier, 0, nullptr, 0,
+                            nullptr);
+      };
+
+      SubmitInfo blocked;
+      blocked.AddWait(gate, 1);
+      const auto first = heap.Commit(descriptor_layout, writes);
+      dispatch(0, first);
+      scheduler.Flush(blocked);
+      // Checked before the set is updated, which is not allowed while the GPU can still use it.
+      const auto second = heap.Commit(descriptor_layout, writes);
+      if (second == first || heap.PoolCount() != pools + 2) {
+        release();
+        scheduler.Finish();
+        Fail(name, "blocked", "a set was reused while its submission was blocked");
+      }
+      dispatch(1, second);
+      const auto second_tick = scheduler.CurrentTick();
+      scheduler.Flush();
+      release();
+      scheduler.Wait(second_tick);
+      const auto third = heap.Commit(descriptor_layout, writes);
+      Require(name, "rewrite", third == first && heap.PoolCount() == pools + 2,
+              "the first set was not reused after its submission finished");
+      dispatch(2, third);
+      scheduler.Finish();
+    }
+    for (size_t i = 0; i < pages.size(); i++) {
+      const auto out = ReadBuffer(name, outputs[i], records * 2);
+      const uint64_t record = out[2] | (uint64_t{out[3]} << 32);
+      Require(name, "results",
+              out[0] == 1 && record == uint64_t{pages[i]} << BufferCache::CACHING_PAGEBITS,
+              "a dispatch did not use its own descriptors");
+      DestroyBuffer(&inputs[i]);
+      DestroyBuffer(&outputs[i]);
+    }
+    DestroyBuffer(&uniform);
+    m_device.destroySemaphore(gate, nullptr);
+    m_device.destroyPipeline(pipeline, nullptr);
+    m_device.destroyPipelineLayout(layout, nullptr);
+    m_device.destroyDescriptorSetLayout(descriptor_layout, nullptr);
+    std::printf("[host]    %-32s ok\n", name);
   }
 
   void CheckGraphicsPushConstantBank() {
@@ -59954,6 +60212,8 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--descriptor-heap-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckDescriptorHeapLargeSet();
+    vulkan.CheckDescriptorHeapSetReuse();
+    vulkan.CheckDescriptorHeapLargeSetRewrite();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--robust-buffer-only") == 0) {
@@ -60692,6 +60952,8 @@ int main(int argc, char **argv) {
   vulkan.CheckHostImageAllocation();
   vulkan.CheckVideoOutHdr10ToSdr();
   vulkan.CheckDescriptorHeapLargeSet();
+  vulkan.CheckDescriptorHeapSetReuse();
+  vulkan.CheckDescriptorHeapLargeSetRewrite();
   vulkan.CheckGpuMappedRangeLifecycle();
   vulkan.CheckStreamBufferRing();
   vulkan.CheckStreamCopyWindow();
