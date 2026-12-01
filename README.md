@@ -130,8 +130,14 @@ Known state:
   once the GPU has finished with it. In two runs with and two without the change, it rose by 0 and
   42 MiB instead of 1,231 and 729 MiB over the same number of memory log lines. The intro can still
   run out of system memory on the 32 GB test PC: a low-memory guard ended both runs without the
-  change and one of the two with it. The other one played for 300 s. Its cost in speed is not
-  measured well enough yet
+  change and one of the two with it. The other one stayed open for its full 300 s, but was probably
+  frozen for about the last 30 s. Its cost in speed is not measured well enough yet
+  ([#25](https://github.com/wololo-wololo/VIcky-Blue/issues/25)).
+- The first cutscene still runs at about 1 FPS in heavy scenes. Compute dispatches with a written
+  table of up to 131,072 buffers now reuse its bindings while its descriptors are unchanged: each
+  takes about 6 ms instead of 19 ms. All their side effects still happen on every dispatch. In a
+  test of eight runs, one of which gave no data, the rest of the work did not get slower. This alone
+  does not make the cutscene smooth
   ([#25](https://github.com/wololo-wololo/VIcky-Blue/issues/25)).
 - Objects no longer pop in and out in the intro and the cell. Deleting an unknown voice port used to
   succeed; the title treats that success as a reason to keep only a random half, quarter or eighth

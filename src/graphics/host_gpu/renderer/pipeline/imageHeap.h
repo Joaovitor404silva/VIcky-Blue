@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_IMAGEHEAP_H_
 
 #include "common/common.h"
+#include "graphics/host_gpu/renderer/cache/keptTable.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 
@@ -59,6 +60,8 @@ public:
 	void InvalidateMemory(uint64_t address, uint64_t size);
 	// The GPU wrote the range, or its GPU-written bytes were downloaded; on the GPU thread.
 	void NoteMetadataWrite(uint64_t address, uint64_t size);
+	// The same for sorted and disjoint ranges, in O(watched pages * log ranges).
+	void NoteMetadataWrites(std::span<const BufferWrite> writes);
 	void UnmapMemory(uint64_t address, uint64_t size);
 	// At a suspend point.
 	void RunGarbageCollector();

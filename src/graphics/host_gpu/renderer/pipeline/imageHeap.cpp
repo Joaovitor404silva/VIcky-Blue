@@ -327,6 +327,17 @@ void ImageHeap::NoteMetadataWrite(uint64_t address, uint64_t size) {
 	if (hit) m_dcc_dirty.store(true, std::memory_order_relaxed);
 }
 
+void ImageHeap::NoteMetadataWrites(std::span<const BufferWrite> writes) {
+	std::scoped_lock lock {m_mutex};
+	const bool hit = std::ranges::any_of(m_dcc_pages, [&](const auto& entry) {
+		const auto page  = entry.first;
+		const auto write = std::ranges::partition_point(
+		    writes, [page](const BufferWrite& item) { return item.end <= page; });
+		return write != writes.end() && write->begin < page + TRACKER_PAGE_SIZE;
+	});
+	if (hit) m_dcc_dirty.store(true, std::memory_order_relaxed);
+}
+
 void ImageHeap::InvalidateMemory(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_mutex};
 	if (!m_dcc_pages.empty()) {

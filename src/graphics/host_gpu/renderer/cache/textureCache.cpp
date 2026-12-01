@@ -2146,6 +2146,14 @@ void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
 	});
 }
 
+void TextureCache::InvalidateMemoryFromGPU(std::span<const uint64_t> addresses) {
+	std::scoped_lock lock {m_lock};
+	ForEachImageWithAddresses(addresses, [](ImageId, Image& image) {
+		image.ClearGpuModified();
+		image.MarkBufferModified();
+	});
+}
+
 bool TextureCache::CopyToImage(uint64_t address, uint64_t source, uint64_t size) {
 	std::scoped_lock lock {m_lock};
 	Common::SmallVector<ImageId, 8> targets;

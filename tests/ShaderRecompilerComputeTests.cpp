@@ -104,6 +104,7 @@
 #include <optional>
 #include <ranges>
 #include <semaphore>
+#include <random>
 #include <set>
 #include <span>
 #include <sstream>
@@ -208,6 +209,33 @@ struct BufferCacheTestAccess {
   }
 
   static std::mutex &BdaSyncMutex(BufferCache &cache) { return cache.m_bda_sync_mutex; }
+
+  static const RangeSet &GpuModifiedRanges(const BufferCache &cache) {
+    return cache.m_gpu_modified_ranges;
+  }
+  static bool IsUnordered(const BufferCache &cache, uint64_t address, uint64_t size) {
+    return cache.m_fetch_order.IsUnordered(cache.m_gpu_modified_ranges, address, size);
+  }
+  // Buffers that were not touched in the current tick.
+  static std::set<uint32_t> UntouchedBuffers(BufferCache &cache) {
+    std::set<uint32_t> ids;
+    cache.m_lru_cache.ForEachItemBelow(cache.m_gc_tick - 1, [&](BufferId id) {
+      ids.insert(id.index);
+      return false;
+    });
+    return ids;
+  }
+  static void AdvanceGcTick(BufferCache &cache) { ++cache.m_gc_tick; }
+
+  // In the order in which cleanup removes them.
+  static std::vector<BufferId> BuffersByLastUse(BufferCache &cache) {
+    std::vector<BufferId> ids;
+    cache.m_lru_cache.ForEachItemBelow(cache.m_gc_tick, [&](BufferId id) {
+      ids.push_back(id);
+      return false;
+    });
+    return ids;
+  }
 
   static BufferId PageOwner(const BufferCache &cache, uint64_t address) {
     const auto *owner = cache.m_page_table.Find(
@@ -330,6 +358,10 @@ struct ImageHeapTestAccess {
   }
   static size_t IndexCount(const ImageHeap &heap) { return heap.m_index.size(); }
   static size_t HeldCount(const ImageHeap &heap) { return heap.m_held.size(); }
+  // Its CPU watch counts as already released, since nothing added one.
+  static void AddMetadataPage(ImageHeap &heap, uint64_t page) { heap.m_dcc_pages[page] = 1; }
+  // Whether watched metadata was written since the last call.
+  static bool TakeMetadataWritten(ImageHeap &heap) { return heap.m_dcc_dirty.exchange(false); }
   static const auto &Slots(const ImageHeap &heap, size_t memory) {
     return heap.m_memories.at(memory)->views.at(0)->slots;
   }
@@ -13922,6 +13954,357 @@ public:
                 bindings.shader_data[program.bindings.MemorySizeDword()] == 0,
             "an empty storage binding was not a zero-length null descriptor");
     std::printf("[host]    %-32s ok\n", name);
+  }
+
+  // A large written table binds and changes the same with kept bindings as one row at a time.
+  // Descriptors in reverse order are not kept. Each path runs the same steps from new caches.
+  void CheckKeptTable() {
+    constexpr const char *name = "KeptTable";
+    constexpr auto page = BufferCache::CACHING_PAGESIZE;
+    constexpr uint64_t size = 1024 * page;
+    constexpr u32 rows = 4096, steps = 12;
+    EnsureRuntimeContext();
+    int64_t direct = -1;
+    void *mapped = nullptr;
+    Require(name, "allocation",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), size, page, 0, &direct) == 0 &&
+                LibKernel::Memory::KernelMapDirectMemory(&mapped, size, 0x33, 0, direct, page) == 0,
+            "guest allocation failed");
+    const auto base = reinterpret_cast<uint64_t>(mapped);
+    auto *words = static_cast<u32 *>(mapped);
+
+    const auto run = [&](bool kept) {
+      std::vector<std::vector<uint64_t>> trace;
+      for (u32 i = 0; i < size / sizeof(u32); ++i) words[i] = i * 2654435761u;
+      RenderContext context(m_runtime_context);
+      auto &scheduler = context.GetCommandScheduler();
+      auto &cache = context.GetBufferCache();
+      auto &textures = context.GetTextureCache();
+      auto &heap = context.GetImageHeap();
+      auto &executor = context.GetRenderExecutor();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      scheduler.Begin(registers, user_config, shaders);
+      context.InitializeGpu(nullptr);
+      context.MapMemory(base, size);
+
+      ShaderModule module;
+      module.id = kept ? 1 : 2;
+      auto &program = module.info;
+      program.stage = ShaderType::Compute;
+      ShaderRecompiler::IR::ResourceSnapshot snapshot;
+      std::mt19937 random{25};
+      for (u32 i = 0; i < rows; ++i) {
+        program.info.buffers.push_back({.packed_stride = 4, .written = true});
+        program.info.buffers[i].descriptor_index = kept ? i : rows - 1 - i;
+        auto &value = snapshot.buffers.emplace_back();
+        value.dword_count = 4;
+        if (i % 16 == 15) continue; // A null row.
+        // Two areas with untouched pages around them. Rows overlap, touch and cross pages.
+        const uint64_t offset = (i % 2 == 0 ? 8 : 128) * page + random() % (64 * page / 16) * 16;
+        const auto address = base + offset;
+        value.dwords = {static_cast<u32>(address), static_cast<u32>(address >> 32u) | (4u << 16u),
+                        static_cast<u32>(1u + random() % 64u), 0u};
+      }
+      // A row at the image's address, and one that only reaches into it.
+      constexpr uint64_t image_offset = 200 * page;
+      const auto set_row = [&](u32 row, uint64_t offset, u32 records) {
+        snapshot.buffers[row].dwords = {static_cast<u32>(base + offset),
+                                        static_cast<u32>((base + offset) >> 32u) | (4u << 16u),
+                                        records, 0u};
+      };
+      set_row(0, image_offset, 16);
+      set_row(1, image_offset + page - 16, 16);
+      program.bindings.descriptor_counts[0] = rows;
+      program.bindings.descriptor_mask = 1;
+      ShaderStageRuntime runtime{&module, &snapshot};
+      PreparedBindings bindings;
+      std::array<PreparedBindings *, 1> stages{&bindings};
+
+      std::array<ImageId, 2> images;
+      for (u32 i = 0; i < images.size(); ++i) {
+        auto desc = MakeLinearDesc(
+            base + image_offset + i * page, 1024, vk::Format::eR8G8B8A8Unorm,
+            Prospero::BufferFormat::k8_8_8_8UNorm, Prospero::ImageType::kColor2D, {16, 16, 1}, 1,
+            4, 1);
+        images[i] = textures.FindImage(desc);
+      }
+      const auto metadata_page = base + 10 * page;
+      ImageHeapTestAccess::AddMetadataPage(heap, metadata_page);
+      auto readback = CreateHostBuffer(name, rows * sizeof(u32),
+                                       vk::BufferUsageFlagBits::eTransferDst, {});
+      const auto address_of = [&](u32 row) {
+        const auto &dwords = snapshot.buffers[row].dwords;
+        return dwords[0] | (uint64_t{dwords[1] & 0xffffu} << 32u);
+      };
+      const auto cpu_write = [&](uint64_t offset, u32 value) {
+        // As a write fault does.
+        cache.InvalidateMemory(base + offset, sizeof(u32));
+        textures.InvalidateMemory(base + offset, sizeof(u32));
+        words[offset / sizeof(u32)] = value;
+      };
+
+      const auto first_rows = snapshot.buffers;
+      const KeptTable *first_table = nullptr;
+      for (u32 step = 0; step < steps; ++step) {
+        switch (step) {
+        case 2: // CPU writes to bytes the table marked, and next to them.
+          for (u32 i = 0; i < 32; ++i) cpu_write(address_of(i * 2) - base, 0x1000u + i);
+          break;
+        case 3: cache.AdvanceFetchEpoch(); break;
+        case 4: // Downloads clear marks.
+          cache.ReadMemory(base + 8 * page, 2 * page);
+          break;
+        case 5: // Joins many of the table's buffers.
+          (void)cache.FindBuffer(base + 4 * page, 100 * page);
+          break;
+        case 6: // GPU contents that a needless upload would lose.
+          for (u32 i = 0; i < 16; ++i) {
+            const auto address = address_of(i * 2);
+            const auto &buffer = cache.GetBuffer(cache.FindBuffer(address, 4));
+            scheduler.Current().Handle().fillBuffer(buffer.Handle(), buffer.Offset(address), 4,
+                                                    0xabc00000u + i);
+          }
+          break;
+        case 7: // Another row set, and a row in a page no row used.
+          set_row(2, 240 * page + 32, 8);
+          set_row(15, 12 * page, 8);
+          cache.AdvanceFetchEpoch();
+          break;
+        case 8: // A write by other work.
+          (void)cache.ObtainBuffer(base + 9 * page, 64, true);
+          break;
+        case 9: // The first row set again.
+          snapshot.buffers = first_rows;
+          cpu_write(140 * page + 4, 0x77u);
+          break;
+        case 10:
+          cache.ReadMemory(base + 8 * page, 64 * page);
+          cache.AdvanceFetchEpoch();
+          break;
+        default: break;
+        }
+        cache.MarkColorMetadataChecked(base + 8 * page, 200 * page, 0x55u);
+        for (const auto id : images) textures.MarkGpuWritten(id);
+        (void)ImageHeapTestAccess::TakeMetadataWritten(heap);
+        BufferCacheTestAccess::AdvanceGcTick(cache);
+
+        executor.PrepareBindings(runtime, bindings);
+        executor.FindBuffers(stages);
+        Require(name, "path", (bindings.table != nullptr) == kept,
+                kept ? "the table was not kept" : "the reversed table was kept");
+        if (step == 0) first_table = bindings.table;
+        Require(name, "reuse", !kept || (bindings.table == first_table) == (step != 7 && step != 8),
+                "step " + std::to_string(step) + " used the wrong kept table");
+        if (step == 11) { // Other work between the two calls.
+          (void)cache.FindBuffer(base + 120 * page, 100 * page);
+        }
+        executor.RebindBuffers(bindings);
+
+        auto &out = trace.emplace_back();
+        out.push_back(ImageHeapTestAccess::TakeMetadataWritten(heap));
+        for (const auto id : images) {
+          const auto &image = textures.GetImage(id);
+          out.push_back(image.IsBufferModified() * 2u + image.IsGpuModified());
+        }
+        const auto untouched = BufferCacheTestAccess::UntouchedBuffers(cache);
+        std::vector<vk::BufferCopy> copies;
+        std::vector<std::pair<vk::Buffer, u32>> sources;
+        for (u32 row = 0; row < rows; ++row) {
+          const auto index = program.info.buffers[row].descriptor_index;
+          const auto &view = bindings.buffers[index];
+          const auto shift =
+              (bindings.shader_data[program.bindings.memory_offset_dword + index / 4] >>
+               (index % 4 * 8)) & 0xffu;
+          const auto bytes = bindings.shader_data[program.bindings.MemorySizeDword() + index];
+          if (!view.buffer) {
+            out.insert(out.end(), {0, view.offset, view.range, shift, bytes});
+            continue;
+          }
+          const auto address = address_of(row);
+          const auto length = snapshot.buffers[row].dwords[2] * 4ull;
+          const auto id = BufferCacheTestAccess::PageOwner(cache, address);
+          const auto &buffer = cache.GetBuffer(id);
+          Require(name, "binding",
+                  buffer.IsInBounds(address, length) && view.buffer == buffer.Handle() &&
+                      view.offset + shift == buffer.Offset(address) &&
+                      view.range == length + shift && bytes == length + shift,
+                  "step " + std::to_string(step) + " row " + std::to_string(row) +
+                      " did not bind its guest range");
+          out.insert(out.end(),
+                     {1, bytes - shift, buffer.CpuAddress() - base, buffer.Size(),
+                      untouched.contains(id.index),
+                      BufferCacheTestAccess::IsUnordered(cache, address, length),
+                      cache.IsColorMetadataChecked(address, length, 0x01u),
+                      cache.IsColorMetadataChecked(address, length, 0x40u)});
+          copies.push_back({buffer.Offset(address), row * sizeof(u32), sizeof(u32)});
+          sources.emplace_back(buffer.Handle(), row);
+        }
+        for (uint64_t at = base; at < base + size; at += TRACKER_PAGE_SIZE) {
+          out.push_back(cache.IsRegionCpuModified(at, TRACKER_PAGE_SIZE) * 2u +
+                        cache.IsRegionGpuModified(at, TRACKER_PAGE_SIZE));
+        }
+        BufferCacheTestAccess::GpuModifiedRanges(cache).ForEach([&](uint64_t begin, uint64_t end) {
+          out.insert(out.end(), {begin - base, end - base});
+        });
+        vk::MemoryBarrier barrier{};
+        barrier.srcAccessMask = vk::AccessFlagBits::eMemoryWrite;
+        barrier.dstAccessMask = vk::AccessFlagBits::eTransferRead;
+        scheduler.Current().Handle().pipelineBarrier(
+            vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer, {}, 1,
+            &barrier, 0, nullptr, 0, nullptr);
+        for (u32 i = 0; i < copies.size(); ++i) {
+          scheduler.Current().Handle().copyBuffer(sources[i].first, readback.buffer, 1, &copies[i]);
+        }
+        barrier.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+        barrier.dstAccessMask = vk::AccessFlagBits::eHostRead;
+        scheduler.Current().Handle().pipelineBarrier(
+            vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eHost, {}, 1, &barrier,
+            0, nullptr, 0, nullptr);
+        scheduler.Finish();
+        const auto contents = ReadBuffer(name, readback, rows);
+        for (const auto &[buffer, row] : sources) out.push_back(contents[row]);
+      }
+      // Where there are no buffers, bindings before the table and then its rows find their buffers
+      // in order. The rows descend by one page each, so the buffer that joins them reserves space
+      // below. Ascending rows would reserve it above. One binding covers the pages of some
+      // rows, so the buffer reserves the space at another row than it would without the binding.
+      constexpr uint64_t cold_page = 700;
+      for (uint64_t i = cold_page - 160; i < size / page - 16; ++i) {
+        Require(name, "cold pages", !BufferCacheTestAccess::PageOwner(cache, base + i * page),
+                "a buffer already covers page " + std::to_string(i));
+      }
+      ShaderModule reader;
+      reader.id = module.id + 2;
+      reader.info = module.info;
+      auto cold = snapshot;
+      for (auto &buffer : reader.info.info.buffers) buffer.descriptor_index += 2;
+      for (u32 i = 0; i < 2; ++i) {
+        reader.info.info.buffers.insert(reader.info.info.buffers.begin(),
+                                        {.packed_stride = 4, .read = true, .formatted = true});
+        reader.info.info.buffers[0].descriptor_index = 1 - i;
+        cold.buffers.insert(cold.buffers.begin(), cold.buffers[0]);
+      }
+      reader.info.bindings.descriptor_counts[0] = rows + 2;
+      const auto set_cold = [&](u32 resource, uint64_t offset, u32 records) {
+        cold.buffers[resource].dwords = {static_cast<u32>(base + offset),
+                                         static_cast<u32>((base + offset) >> 32u) | (4u << 16u),
+                                         records, 0u};
+      };
+      set_cold(0, (cold_page - 12) * page, 4 * page / 4);
+      // Has its own buffer, which is used before those of the rows. Reads of up to a page can be
+      // copied without using a buffer.
+      set_cold(1, 1005 * page, 2 * page / 4);
+      for (u32 row = 0; row < rows; ++row) {
+        cold.buffers[row + 2].dwords = {};
+        if (row < 40) set_cold(row + 2, (cold_page - row) * page + page / 2, page / 4);
+        // Each of these gets its own buffer.
+        if (row >= 40 && row < 120) {
+          set_cold(row + 2, (1000 - 3 * (row - 40)) * page + row % 4 * 4, 16);
+        }
+      }
+      const ShaderStageRuntime reader_runtime{&reader, &cold};
+      executor.PrepareBindings(reader_runtime, bindings);
+      executor.FindBuffers(stages);
+      Require(name, "cold path", (bindings.table != nullptr) == kept,
+              "a table after another binding took the wrong path");
+      auto &layout = trace.emplace_back();
+      for (uint64_t at = base; at < base + size; at += page) {
+        const auto id = BufferCacheTestAccess::PageOwner(cache, at);
+        if (!id) {
+          layout.push_back(0);
+          continue;
+        }
+        const auto &buffer = cache.GetBuffer(id);
+        layout.insert(layout.end(), {1, buffer.CpuAddress() - base, buffer.Size()});
+      }
+      // The rows use their buffers in table order, which decides what cleanup removes first.
+      BufferCacheTestAccess::AdvanceGcTick(cache);
+      executor.RebindBuffers(bindings);
+      for (u32 i = 0; i < rows + 2; ++i) {
+        const auto index = reader.info.info.buffers[i].descriptor_index;
+        const auto &view = bindings.buffers[index];
+        const auto &dwords = cold.buffers[i].dwords;
+        const auto shift =
+            (bindings.shader_data[reader.info.bindings.memory_offset_dword + index / 4] >>
+             (index % 4 * 8)) & 0xffu;
+        const auto bytes = bindings.shader_data[reader.info.bindings.MemorySizeDword() + index];
+        const auto address = dwords[0] | uint64_t{dwords[1] & 0xffffu} << 32u;
+        const auto length = dwords[2] * 4ull;
+        bool same = !view.buffer && view.offset == 0 && view.range == vk::WholeSize &&
+                    shift == 0 && bytes == 0;
+        if (length != 0) {
+          const auto &buffer = cache.GetBuffer(BufferCacheTestAccess::PageOwner(cache, address));
+          same = view.buffer == buffer.Handle() &&
+                 view.offset + shift == buffer.Offset(address) && view.range == length + shift &&
+                 bytes == length + shift;
+        }
+        Require(name, "cold binding", same,
+                "resource " + std::to_string(i) + " did not bind its guest range");
+      }
+      for (const auto id : BufferCacheTestAccess::BuffersByLastUse(cache)) {
+        const auto &buffer = cache.GetBuffer(id);
+        layout.insert(layout.end(), {buffer.CpuAddress() - base, buffer.Size()});
+      }
+      Require(name, "invalid range", !cache.FindCoveringBuffer(uint64_t{1} << 44u, 64),
+              "a range outside guest memory has a buffer");
+
+      if (kept) {
+        const auto table_of = [&](const ShaderModule &user, const auto &resources) {
+          const ShaderStageRuntime user_runtime{&user, &resources};
+          PreparedBindings prepared;
+          executor.PrepareBindings(user_runtime, prepared);
+          std::array<PreparedBindings *, 1> user_stages{&prepared};
+          executor.FindBuffers(user_stages);
+          return prepared.table;
+        };
+        // Fill all kept tables. One with too many varying rows must not replace any of them.
+        for (u32 i = 1; i <= 2; ++i) {
+          set_row(3, 30 * page, 8 + i);
+          Require(name, "fill", table_of(module, snapshot) != nullptr, "a table was not kept");
+        }
+        auto varying = snapshot;
+        for (u32 i = 0; i < 257; ++i) {
+          varying.buffers[i].dwords = {static_cast<u32>(base + size - page),
+                                       static_cast<u32>((base + size - page) >> 32u) | (4u << 16u),
+                                       UINT32_MAX, 0u};
+        }
+        Require(name, "varying rows",
+                table_of(module, varying) == nullptr &&
+                    std::ranges::all_of(cache.GetKeptTables().tables,
+                                        [](const KeptTable &t) { return t.layout.count != 0; }),
+                "a table that could not be kept was used or replaced a kept one");
+
+      }
+      context.UnmapMemory(base, size);
+      scheduler.Finish();
+      DestroyBuffer(&readback);
+      return trace;
+    };
+
+    const auto expected = run(false);
+    const auto actual = run(true);
+    for (u32 step = 0; step <= steps; ++step) {
+      const auto &a = expected[step];
+      const auto &b = actual[step];
+      const auto [first, second] = std::ranges::mismatch(a, b);
+      Require(name, "same state", a == b,
+              "step " + std::to_string(step) + " differs at value " +
+                  std::to_string(first - a.begin()) + " of " + std::to_string(a.size()));
+    }
+    // The steps reach every kind of state.
+    const auto has = [&](u32 step, size_t value, uint64_t wanted) {
+      return expected[step][value] == wanted;
+    };
+    Require(name, "coverage", has(0, 0, 1) && has(0, 1, 2) && has(0, 2, 1),
+            "the metadata note, the image at a row's address or the one between rows was wrong");
+    Require(name, "release",
+            LibKernel::Memory::KernelMunmap(base, size) == 0 &&
+                LibKernel::Memory::KernelReleaseDirectMemory(direct, size) == 0,
+            "guest allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
   }
 
   // A descriptor the guest left pointing at unmapped memory faults only when the shader touches
@@ -60687,6 +61070,11 @@ int main(int argc, char **argv) {
     CheckDepthTargetFootprints();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--kept-table-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckKeptTable();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--bda-page-table-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckBdaPageTableUploads();
@@ -60973,6 +61361,7 @@ int main(int argc, char **argv) {
   vulkan.CheckZeroStrideBufferBinding();
   vulkan.CheckNullStorageBufferDescriptor();
   vulkan.CheckUnmappedBufferDescriptor();
+  vulkan.CheckKeptTable();
   vulkan.CheckNullTextureDescriptors();
   vulkan.CheckBdaPageTableUploads();
   vulkan.CheckBdaSyncUploads();

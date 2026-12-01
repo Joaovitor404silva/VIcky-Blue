@@ -134,7 +134,91 @@ public:
 		}
 	}
 
+	// Calls func(item, begin, end) for the parts of each item's [begin, end) that are not in the set,
+	// in ascending order. The items are sorted and disjoint, and func must not change the set.
+	// O(items + ranges).
+	template <typename Items, typename Func>
+	void ForEachGap(const Items& items, Func&& func) const {
+		auto it = m_ranges.begin();
+		for (const auto& item: items) {
+			auto at = item.begin;
+			while (it != m_ranges.end() && it->second <= at) {
+				++it;
+			}
+			// The last range can also reach the next item, so it stays current.
+			for (auto next = it; at < item.end; ++next) {
+				if (next == m_ranges.end() || next->first >= item.end) {
+					func(item, at, item.end);
+					break;
+				}
+				if (next->first > at) {
+					func(item, at, next->first);
+				}
+				at = next->second;
+				it = next;
+			}
+		}
+	}
+
+	// Adds every item's [begin, end). The items are sorted and disjoint. O(items + ranges).
+	template <typename Items>
+	void AddSorted(const Items& items) {
+		if (items.empty()) {
+			return;
+		}
+		std::vector<Range> all;
+		all.reserve(m_ranges.size() + items.size());
+		const auto append = [&all](uint64_t begin, uint64_t end) {
+			if (!all.empty() && begin <= all.back().second) {
+				all.back().second = std::max(all.back().second, end);
+			} else {
+				all.emplace_back(begin, end);
+			}
+		};
+		auto range = m_ranges.begin();
+		for (const auto& item: items) {
+			for (; range != m_ranges.end() && range->first < item.begin; ++range) {
+				append(range->first, range->second);
+			}
+			append(item.begin, item.end);
+		}
+		for (; range != m_ranges.end(); ++range) {
+			append(range->first, range->second);
+		}
+		m_ranges.swap(all);
+	}
+
+	// Subtracts every item's [begin, end). The items are sorted and disjoint. O(items + ranges).
+	template <typename Items>
+	void SubtractSorted(const Items& items) {
+		if (m_ranges.empty()) {
+			return;
+		}
+		std::vector<Range> left;
+		left.reserve(m_ranges.size());
+		auto item = items.begin();
+		for (const auto& [begin, end]: m_ranges) {
+			auto at = begin;
+			while (item != items.end() && item->end <= at) {
+				++item;
+			}
+			for (auto next = item; next != items.end() && next->begin < end; ++next) {
+				if (next->begin > at) {
+					left.emplace_back(at, next->begin);
+				}
+				at   = std::max(at, next->end);
+				item = next;
+			}
+			if (at < end) {
+				left.emplace_back(at, end);
+			}
+		}
+		m_ranges.swap(left);
+	}
+
 	[[nodiscard]] bool Empty() const { return m_ranges.empty(); }
+
+	bool operator==(const RangeSet& other) const = default;
 
 private:
 	using Range = std::pair<uint64_t, uint64_t>;

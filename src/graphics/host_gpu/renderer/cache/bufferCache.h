@@ -9,12 +9,14 @@
 #include "graphics/host_gpu/memoryTracker.h"
 #include "graphics/host_gpu/rangeSet.h"
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
+#include "graphics/host_gpu/renderer/cache/keptTable.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 
 #include <unordered_map>
 #include <array>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <utility>
@@ -25,6 +27,7 @@ namespace Libs::Graphics {
 struct GraphicContext;
 class CommandScheduler;
 class TextureCache;
+struct KeptTables;
 
 using BufferId = Common::SlotId;
 inline constexpr BufferId NULL_BUFFER_ID {0};
@@ -68,10 +71,18 @@ public:
 	[[nodiscard]] uint64_t DrawWindow() const noexcept { return m_draw_window; }
 	[[nodiscard]] Buffer&  GetBuffer(BufferId id) { return m_slot_buffers[id]; }
 	[[nodiscard]] BufferId FindBuffer(uint64_t vaddr, uint64_t size);
+	// The buffer that holds the whole range, or none. Never adds one.
+	[[nodiscard]] BufferId FindCoveringBuffer(uint64_t vaddr, uint64_t size) const;
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBuffer(uint64_t vaddr, uint64_t size,
 	                                                        bool     is_written,
 	                                                        bool     is_texel_buffer = false,
 	                                                        BufferId id              = {});
+	// What ObtainBuffer does for written ranges, for sorted and disjoint ranges that each lie in
+	// their current buffer. O(ranges + GPU-modified ranges), plus the normal path for each part
+	// that is not GPU-modified yet.
+	void MarkWritten(std::span<const BufferWrite> writes, std::span<const BufferId> buffers);
+	[[nodiscard]] const BufferChangeLog& GetChangeLog() const noexcept { return m_change_log; }
+	[[nodiscard]] KeptTables&            GetKeptTables() noexcept { return *m_kept_tables; }
 	[[nodiscard]] StreamBuffer&                GetUtilityBuffer(MemoryUsage usage) noexcept {
 		switch (usage) {
 			case MemoryUsage::Upload: return m_staging_buffer;
@@ -175,6 +186,9 @@ private:
 	Common::LeastRecentlyUsedCache<BufferId, uint64_t> m_lru_cache;
 	BufferMap                                         m_buffers;
 	PageTable                                         m_page_table;
+	BufferChangeLog                                   m_change_log;
+	std::unique_ptr<KeptTables>                       m_kept_tables;
+	std::vector<BufferWrite>                          m_write_gaps;
 	RangeSet                                          m_gpu_modified_ranges;
 	FetchOrderTracker                                 m_fetch_order;
 	// One per TileManager::ColorClearSlots key slot.

@@ -9,6 +9,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -118,6 +119,7 @@ void BufferCache::ChangeRegister(BufferId id) {
 			m_page_table[page] = {};
 		}
 	}
+	m_change_log.Add(buffer.CpuAddress(), buffer.CpuAddress() + buffer.Size());
 	const auto size_pages = pages.last_exclusive - pages.first;
 	const auto table_offset = PageIndex(buffer.CpuAddress()) * sizeof(vk::DeviceAddress);
 	if constexpr (insert) {
@@ -241,6 +243,7 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
       m_download_buffer(graphics, scheduler, MemoryUsage::Download, 64 * MiB),
       m_device_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 128 * MiB),
       m_texture_cache(texture_cache) {
+	m_kept_tables = std::make_unique<KeptTables>();
 	std::memset(m_gds_buffer.Mapped().data(), 0, static_cast<size_t>(m_gds_buffer.Size()));
 	m_gds_buffer.Flush(0, m_gds_buffer.Size());
 	SetVulkanObjectNameF(m_graphics.device, m_bda_pagetable_buffer.Handle(),
@@ -324,6 +327,16 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 	});
 }
 
+BufferId BufferCache::FindCoveringBuffer(uint64_t vaddr, uint64_t size) const {
+	if (!GuestRange {vaddr, size}.Valid()) {
+		return {};
+	}
+	const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
+	return owner != nullptr && *owner && m_slot_buffers[*owner].IsInBounds(vaddr, size)
+	           ? *owner
+	           : BufferId {};
+}
+
 BufferId BufferCache::FindBuffer(uint64_t vaddr, uint64_t size) {
 	if (vaddr == 0) {
 		return NULL_BUFFER_ID;
@@ -331,14 +344,8 @@ BufferId BufferCache::FindBuffer(uint64_t vaddr, uint64_t size) {
 	if (!GuestRange {vaddr, size}.Valid()) {
 		EXIT("BufferCache: invalid buffer discovery request\n");
 	}
-	const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
-	if (owner != nullptr && *owner) {
-		auto& buffer = m_slot_buffers[*owner];
-		if (buffer.IsInBounds(vaddr, size)) {
-			return *owner;
-		}
-	}
-	return CreateBuffer(vaddr, size);
+	const auto covering = FindCoveringBuffer(vaddr, size);
+	return covering ? covering : CreateBuffer(vaddr, size);
 }
 
 BufferCache::OverlapResult BufferCache::ResolveOverlaps(uint64_t vaddr, uint64_t size) {
@@ -536,6 +543,39 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		ForgetColorMetadataChecks(vaddr, size);
 	}
 	return {&buffer, buffer.Offset(vaddr)};
+}
+
+void BufferCache::MarkWritten(std::span<const BufferWrite> writes,
+                              std::span<const BufferId>    buffers) {
+	if (writes.empty()) {
+		return;
+	}
+	// Cleanup removes buffers in the order of their first use in a tick.
+	for (const auto id: buffers) {
+		TouchBuffer(m_slot_buffers[id]);
+	}
+	// The pages of GPU-modified bytes are GPU-dirty, so they are not CPU-dirty. They need no upload
+	// and are already marked. A download removes its bytes here before it clears their pages.
+	m_write_gaps.clear();
+	m_gpu_modified_ranges.ForEachGap(
+	    writes, [this](const BufferWrite& write, uint64_t begin, uint64_t end) {
+		    m_write_gaps.push_back({begin, end, write.id});
+	    });
+	// Joined rows can need more than the staging buffer holds, so upload them in parts.
+	constexpr uint64_t MaxPart = 64 * MiB;
+	for (const auto& [begin, end, id]: m_write_gaps) {
+		for (auto at = begin; at < end;) {
+			const auto next = std::min(end, Common::AlignDown(at, MaxPart) + MaxPart);
+			(void)SynchronizeBuffer(m_slot_buffers[id], at, next - at, true, false);
+			at = next;
+		}
+	}
+	m_fetch_order.NoteNewMarkings(m_write_gaps);
+	m_gpu_modified_ranges.AddSorted(m_write_gaps);
+	m_scheduler.Context().GetImageHeap().NoteMetadataWrites(writes);
+	for (auto& checked: m_checked_color_metadata) {
+		checked.SubtractSorted(writes);
+	}
 }
 
 std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, uint64_t size) {

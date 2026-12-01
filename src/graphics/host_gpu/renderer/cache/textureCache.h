@@ -18,6 +18,7 @@
 #include <bitset>
 #include <map>
 #include <mutex>
+#include <span>
 #include <type_traits>
 #include <unordered_set>
 #include <vector>
@@ -83,6 +84,9 @@ public:
 	                                        uint32_t packed_clear);
 	void               InvalidateMemory(uint64_t address, uint64_t size);
 	void               InvalidateMemoryFromGPU(uint64_t address, uint64_t size);
+	// The same for nonempty ranges that start at `addresses`, which are sorted and distinct.
+	// O(addresses + images in their pages * log addresses).
+	void               InvalidateMemoryFromGPU(std::span<const uint64_t> addresses);
 	// Writes a copy into whole levels of one layer of a GPU-written image straight into it, and
 	// returns false for any other copy.
 	[[nodiscard]] bool CopyToImage(uint64_t address, uint64_t source, uint64_t size);
@@ -220,6 +224,25 @@ private:
 			if (entry.address == address) {
 				func(entry.id, m_slot_images[entry.id]);
 			}
+		}
+	}
+
+	// Calls func for each image registered at one of the sorted, distinct addresses.
+	template <typename Func>
+	void ForEachImageWithAddresses(std::span<const uint64_t> addresses, Func&& func) {
+		for (auto first = addresses.begin(); first != addresses.end();) {
+			const auto page = *first >> ImagePageTable::kPageBits;
+			const auto last = std::find_if(first, addresses.end(), [page](uint64_t address) {
+				return address >> ImagePageTable::kPageBits != page;
+			});
+			if (const auto* bucket = m_image_page_table.Find(page); bucket != nullptr) {
+				for (const auto& entry: bucket->entries) {
+					if (entry.size != 0 && std::binary_search(first, last, entry.address)) {
+						func(entry.id, m_slot_images[entry.id]);
+					}
+				}
+			}
+			first = last;
 		}
 	}
 
